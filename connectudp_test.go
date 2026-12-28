@@ -3426,10 +3426,8 @@ var connectUDPConformance = []conformanceCase{
 			up := startH3Upstream(t, ca, nil, true, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set(http3.CapsuleProtocolHeader, "?1")
 				w.WriteHeader(http.StatusOK)
-				str, err := w.(http3.HTTPStreamer).HTTPStream()
-				if err != nil {
-					return
-				}
+				_ = http.NewResponseController(w).Flush()
+				str := w.(http3.HTTPStreamer).HTTPStream()
 				_ = str.SendDatagram(httpDatagram(2, []byte("context 2")))
 				_ = str.SendDatagram(httpDatagram(0, []byte("context 0")))
 				<-r.Context().Done()
@@ -3600,8 +3598,31 @@ var connectUDPConformance = []conformanceCase{
 	},
 	{
 		id: "rfc9297/2/2", name: "a QUIC datagram on the stream of a GET",
-		req:  "If an HTTP Datagram is received and it is associated with a request that has no known semantics for HTTP Datagrams, the receiver MUST terminate the request. If HTTP/3 is in use, the request stream MUST be aborted with H3_DATAGRAM_ERROR (0x33).",
-		skip: "quic-go queues the datagrams of any request stream, and detecting one on a request without datagram semantics would cost the proxy a reader per HTTP/3 request",
+		req: "If an HTTP Datagram is received and it is associated with a request that has no known semantics for HTTP Datagrams, the receiver MUST terminate the request. If HTTP/3 is in use, the request stream MUST be aborted with H3_DATAGRAM_ERROR (0x33).",
+		run: func(t *testing.T) {
+			entered := make(chan struct{})
+			b := newTLSProxyBench(t, always(okReply))
+			b.p.MustAdd("hold.test/", HTTP(func(c *HTTPCtx) (*http.Response, error) {
+				close(entered)
+				<-c.Request().Context().Done()
+				return nil, c.Request().Context().Err()
+			}))
+			ca, err := GenerateCA()
+			require.NoError(t, err)
+			front, _ := startQUICFront(t, b.p, ca)
+			h, err := newH3ConnWith(dialQUICFront(t, front, ca), quicvarint.Append(quicvarint.Append(nil, 0x33), 1))
+			require.NoError(t, err)
+			s := h.open(t, h3Request("GET", "hold.test", "/"))
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request reached no handler")
+			}
+			require.NoError(t, h.SendDatagram(append(quicvarint.Append(nil, uint64(s.StreamID()/4)), "x"...)))
+			code, ok := h3ErrCode(s.message(true).err)
+			require.True(t, ok, "the stream was not reset")
+			assert.Equal(t, http3.ErrCodeDatagramError, code)
+		},
 	},
 	{
 		id: "rfc9297/2.1/1", name: "a Quarter Stream ID past 2^60-1",
@@ -3657,8 +3678,10 @@ var connectUDPConformance = []conformanceCase{
 	},
 	{
 		id: "rfc9297/2.1.1/2", name: "a SETTINGS_H3_DATAGRAM of 2",
-		req:  "If the SETTINGS_H3_DATAGRAM setting is received with a value that is neither 0 nor 1, the receiver MUST terminate the connection with error H3_SETTINGS_ERROR.",
-		skip: "quic-go parses the SETTINGS frame of both ends",
+		req: "If the SETTINGS_H3_DATAGRAM setting is received with a value that is neither 0 nor 1, the receiver MUST terminate the connection with error H3_SETTINGS_ERROR.",
+		run: func(t *testing.T) {
+			wantH3SettingsClose(t, quicvarint.Append(quicvarint.Append(nil, 0x33), 2), http3.ErrCodeSettingsError)
+		},
 	},
 	{
 		id: "rfc9297/2.1.1/3", name: "an HTTP/3 upstream proxy without SETTINGS_H3_DATAGRAM",
@@ -3859,10 +3882,8 @@ var connectUDPConformance = []conformanceCase{
 					up := startH3Upstream(t, ca, nil, true, func(w http.ResponseWriter, r *http.Request) {
 						w.Header().Set(http3.CapsuleProtocolHeader, "?1")
 						w.WriteHeader(http.StatusOK)
-						str, err := w.(http3.HTTPStreamer).HTTPStream()
-						if err != nil {
-							return
-						}
+						_ = http.NewResponseController(w).Flush()
+						str := w.(http3.HTTPStreamer).HTTPStream()
 						_, _ = str.Write(truncated)
 						_ = str.Close()
 						_, err = io.ReadAll(str)
@@ -3978,10 +3999,8 @@ var connectUDPConformance = []conformanceCase{
 			up := startH3Upstream(t, ca, nil, true, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set(http3.CapsuleProtocolHeader, "?1")
 				w.WriteHeader(http.StatusOK)
-				str, err := w.(http3.HTTPStreamer).HTTPStream()
-				if err != nil {
-					return
-				}
+				_ = http.NewResponseController(w).Flush()
+				str := w.(http3.HTTPStreamer).HTTPStream()
 				go func() {
 					buf := make([]byte, 4096)
 					for {

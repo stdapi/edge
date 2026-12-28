@@ -319,12 +319,19 @@ func abortWith(w http.ResponseWriter, r *http.Request, code http3.ErrCode) {
 	if hs, ok := w.(http3.HTTPStreamer); ok {
 		// RFC 9114 4.1.1 resets an abandoned response with H3_REQUEST_CANCELLED, where quic-go
 		// resets an aborted handler with H3_INTERNAL_ERROR.
-		if str, err := hs.HTTPStream(); err == nil {
+		if str := unwrittenStream(hs); str != nil {
 			str.CancelWrite(quic.StreamErrorCode(code))
 			str.CancelRead(quic.StreamErrorCode(code))
 		}
 	}
 	panic(http.ErrAbortHandler)
+}
+
+// unwrittenStream returns the HTTP/3 stream under hs, nil once a byte of the response body went
+// through the response writer, where HTTPStream panics.
+func unwrittenStream(hs http3.HTTPStreamer) (str *http3.Stream) {
+	defer func() { _ = recover() }()
+	return hs.HTTPStream()
 }
 
 // announceTrailers copies the trailer names the upstream declared into the response header, so

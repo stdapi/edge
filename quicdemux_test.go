@@ -480,7 +480,7 @@ var quicConformance = []conformanceCase{
 	{
 		id: "rfc9369/4/1", name: "a QUIC v2 connection",
 		req:  "Any QUIC endpoint that supports QUIC version 2 MUST send, process, and validate the version_information transport parameter specified in [QUIC-VN] to prevent version downgrade attacks.",
-		skip: "quic-go v0.63 sends no version_information transport parameter, and the terminating stacks accept the versions quic-go supports",
+		skip: "quic-go sends, processes and validates version_information inside its handshake, before edge gets the connection",
 	},
 }
 

@@ -132,7 +132,6 @@ type server struct {
 	tracked    gauge
 	frontsLive gauge
 	h3Live     gauge
-	h3Gate     h3Gate
 	doneOne    sync.Once
 	cutOnce    sync.Once
 	// cutStarter records who started the cut, cutByDeadline or cutByClose.
@@ -251,7 +250,6 @@ func newServer(p *Proxy) (*server, error) {
 		IdleTimeout:     p.cfg.server.idleTimeout,
 		Logger:          p.cfg.logger,
 		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
-			s.h3Gate.counted(c)
 			// The handshake is over by the time a connection is handed here, so the session
 			// has its TLS state from the start.
 			sess := newSession(p, ctx, nil, Target{}, KindHTTP, HTTP3)
@@ -658,7 +656,7 @@ func (p *Proxy) ServeQUIC(pc net.PacketConn, cert tls.Certificate) error {
 		return context.WithValue(ctx, h3TokenKey{}, t), nil
 	}}
 	acceptCtx, stopAccept := context.WithCancel(context.Background())
-	front := &quicFront{late: p.srv.lateH3, gate: &p.srv.h3Gate, logger: p.cfg.logger, own: p.srv.fwd.up.own, conns: make(map[*quic.Conn]struct{}),
+	front := &quicFront{late: p.srv.lateH3, logger: p.cfg.logger, own: p.srv.fwd.up.own, conns: make(map[*quic.Conn]struct{}),
 		sessOf: func(c *quic.Conn) *Session { return p.srv.frontSessionOf(c) },
 		tr:     tr, pc: pc, closed: make(chan struct{}), stopAccept: stopAccept}
 	if !p.srv.tryTrackFront(front) {
@@ -724,57 +722,12 @@ func h3Trace(ctx context.Context, _ bool, _ quic.ConnectionID) qlogwriter.Trace 
 	return nil
 }
 
-// h3Gate orders the start of the service of a connection on an HTTP/3 server before the
-// shutdown of that server. quic-go counts a connection only after it checked that its server is
-// open, and a shutdown between the two closes the connection with H3_NO_ERROR and no answer.
-type h3Gate struct {
-	// counting maps the connections between the start of their service and their count.
-	counting sync.Map
-	mu       sync.RWMutex
-	shut     bool
-}
-
-// serve serves c on srv, and returns http.ErrServerClosed once the shutdown of srv began. The
-// shutdown waits while c is between the check of its server and its count.
-func (g *h3Gate) serve(srv *http3.Server, c *quic.Conn) error {
-	g.mu.RLock()
-	if g.shut {
-		g.mu.RUnlock()
-		return http.ErrServerClosed
-	}
-	held := new(atomic.Bool)
-	held.Store(true)
-	g.counting.Store(c, held)
-	err := srv.ServeQUICConn(c)
-	g.counting.Delete(c)
-	if held.Swap(false) {
-		g.mu.RUnlock()
-	}
-	return err
-}
-
-// counted runs in the ConnContext of the server, once quic-go counted c.
-func (g *h3Gate) counted(c *quic.Conn) {
-	if v, ok := g.counting.Load(c); ok && v.(*atomic.Bool).Swap(false) {
-		g.mu.RUnlock()
-	}
-}
-
-// shutdown shuts srv down once no connection is between the check of its server and its count.
-func (g *h3Gate) shutdown(ctx context.Context, srv *http3.Server) error {
-	g.mu.Lock()
-	g.shut = true
-	g.mu.Unlock()
-	return srv.Shutdown(ctx)
-}
-
 // quicFront records the connections accepted on an HTTP/3 front, so a cut closes them with
 // a CONNECTION_CLOSE before the transport under them.
 type quicFront struct {
 	// late returns a server of its own for a connection that reaches the shared one after the
 	// start of the drain, nil once a cut started.
 	late   func() *http3.Server
-	gate   *h3Gate
 	logger *slog.Logger
 	own    *ownSockets
 	conns  map[*quic.Conn]struct{}
@@ -816,7 +769,7 @@ func (f *quicFront) accept(ctx context.Context, ln *quic.Listener, h3 *http3.Ser
 }
 
 func (f *quicFront) serve(h3 *http3.Server, c *quic.Conn) {
-	err := f.gate.serve(h3, c)
+	err := h3.ServeQUICConn(c)
 	if errors.Is(err, http.ErrServerClosed) && c.Context().Err() == nil && f.late != nil {
 		// The drain shut the server down before it had the connection.
 		if late := f.late(); late != nil {
@@ -912,7 +865,7 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	drains.Go(func() { errs[0] = p.srv.h2.Shutdown(ctx) })
 	// quic-go closes every connection once the context of its Shutdown ends, before the cut
 	// has ended their requests, so the cut ends them instead.
-	drains.Go(func() { errs[1] = p.srv.h3Gate.shutdown(context.WithoutCancel(ctx), p.srv.h3) })
+	drains.Go(func() { errs[1] = p.srv.h3.Shutdown(context.WithoutCancel(ctx)) })
 	drains.Go(func() { errs[2] = p.srv.term2.Shutdown(ctx) })
 	drains.Go(func() { errs[3] = p.srv.frontsLive.waitCtx(ctx) })
 	for i, d := range demuxes {
@@ -2033,7 +1986,7 @@ func (s *server) cutAll() {
 	cancel()
 	go func() { _ = s.h2.Shutdown(done) }()
 	go func() { _ = s.term2.Shutdown(done) }()
-	go func() { _ = s.h3Gate.shutdown(context.Background(), s.h3) }()
+	go func() { _ = s.h3.Shutdown(context.Background()) }()
 
 	// The units end first, the requests and the sessions together, so their origin reads a cut
 	// and a stream is reset or a TLS connection writes its close_notify before the carrier or
