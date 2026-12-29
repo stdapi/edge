@@ -395,6 +395,7 @@ type connectUDPTunnel struct {
 	closeOnce  sync.Once
 	sentOnce   sync.Once
 	answerOnce sync.Once
+	cause      atomic.Uint32
 	ending     atomic.Bool
 	// closed refuses datagrams that reach the demultiplexer after the tunnel ended, so a
 	// datagram in flight cannot recreate the flow the close removed.
@@ -576,7 +577,7 @@ func (t *connectUDPTunnel) sender(pipe tunnelPipe) {
 		pipe.fail()
 		return
 	}
-	_ = pipe.closeBy(deadline)
+	_ = pipe.endBy(cause(t.cause.Load()), deadline)
 }
 
 func (t *connectUDPTunnel) sendDatagram(pipe tunnelPipe, b []byte) {
@@ -596,6 +597,9 @@ func (t *connectUDPTunnel) Close() error { return t.endBy(causeReturned, time.No
 
 func (t *connectUDPTunnel) endBy(c cause, deadline time.Time) error {
 	t.deadline.CompareAndSwap(0, deadline.UnixNano())
+	if c.immediate() {
+		t.cause.Store(uint32(c))
+	}
 	t.closeWith(formOf(framed, c) == formFailed)
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
@@ -610,6 +614,9 @@ func (t *connectUDPTunnel) endBy(c cause, deadline time.Time) error {
 		}
 	}
 	_ = (*pipe).setWriteDeadline(deadline)
+	if c.immediate() && t.ending.Load() {
+		_ = (*pipe).endBy(c, deadline)
+	}
 	select {
 	case <-t.sent:
 	case <-timer.C:

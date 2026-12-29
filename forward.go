@@ -400,9 +400,11 @@ func newForwarder(p *Proxy) (*forwarder, error) {
 	return f, nil
 }
 
-func (f *forwarder) close(deadline time.Time) { f.closed.Do(func() { f.closeBy(deadline) }) }
+func (f *forwarder) close(cs cause, deadline time.Time) {
+	f.closed.Do(func() { f.endBy(cs, deadline) })
+}
 
-func (f *forwarder) closeBy(deadline time.Time) {
+func (f *forwarder) endBy(cs cause, deadline time.Time) {
 	f.mu.Lock()
 	pools := f.pools.Values()
 	for _, pool := range f.retired {
@@ -424,7 +426,7 @@ func (f *forwarder) closeBy(deadline time.Time) {
 		close(closed)
 	}()
 	waitUntil(closed, deadline)
-	f.up.close(deadline)
+	f.up.close(cs, deadline)
 }
 
 // poolFor returns the pool of req, through the proxy [Transport.Proxy] selects, called with

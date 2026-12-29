@@ -254,12 +254,10 @@ func (c noICMPConn) Read(b []byte) (int, error) {
 	}
 }
 
-// closeBy and Abort reach the ends of the socket under the filter, a chained exit's included.
-func (c noICMPConn) closeBy(deadline time.Time) error {
-	if cb, ok := c.Conn.(interface{ closeBy(time.Time) error }); ok {
-		return cb.closeBy(deadline)
-	}
-	return c.Close()
+// endBy and Abort reach the ends of the socket under the filter, a chained exit's included.
+func (c noICMPConn) endBy(cs cause, deadline time.Time) error {
+	endLeg(c.Conn, cs, deadline)
+	return nil
 }
 
 func (c noICMPConn) Abort() { abort(c.Conn) }

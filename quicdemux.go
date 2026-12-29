@@ -333,6 +333,8 @@ type udpFlow struct {
 	// alts are the origins reached through SendTo, keyed on the address as the handler wrote
 	// it. Guarded by the demux mutex.
 	alts map[string]*udpAlt
+	// ending is the connections the end of the flow closes, guarded by the demux mutex.
+	ending []net.Conn
 	// outQ is the outbound datagrams waiting for the handler.
 	outQ   chan udpDatagram
 	target Target
@@ -466,7 +468,7 @@ func closeListener(ln quicListener) {
 const h3NoError quic.ApplicationErrorCode = 0x100
 
 func closeNoError(qc *quic.Conn) error {
-	return closeQUIC(qc, noErrorCode(qc), time.Now().Add(flushTimeout))
+	return closeQUIC(qc, noErrorCode(qc), causeReturned, time.Now().Add(flushTimeout))
 }
 
 func noErrorCode(qc *quic.Conn) quic.ApplicationErrorCode {
@@ -503,7 +505,7 @@ func failedCode(qc *quic.Conn) quic.ApplicationErrorCode {
 }
 
 func closeFailed(qc *quic.Conn) error {
-	return closeQUIC(qc, failedCode(qc), time.Now().Add(flushTimeout))
+	return closeQUIC(qc, failedCode(qc), causeReturned, time.Now().Add(flushTimeout))
 }
 
 // alertNoApplicationProtocol is the alert crypto/tls ends a TLS handshake with when no
@@ -541,7 +543,7 @@ func (c *quicConnCloser) inFlight() bool {
 func (c *quicConnCloser) endBy(cs cause, deadline time.Time) error {
 	failed := formOf(framed, cs) == formFailed
 	if q := c.legs.Load(); q != nil {
-		q.endLegs(failed, deadline)
+		q.endLegs(cs, deadline)
 	}
 
 	c.d.mu.Lock()
@@ -1705,7 +1707,7 @@ func (d *quicDemux) alternate(u *udpFlow, addr string) (*udpAlt, error) {
 		return nil, err
 	}
 	if existing != nil {
-		closeLegBy(conn, time.Now().Add(flushTimeout))
+		endLeg(conn, causeReturned, time.Now().Add(flushTimeout))
 		return existing, nil
 	}
 
@@ -1803,6 +1805,7 @@ func (u *udpFlow) endLocked() []net.Conn {
 		conns = append(conns, alt.conn)
 	}
 	u.alts = nil
+	u.ending = conns
 	return conns
 }
 
@@ -1816,29 +1819,32 @@ func (d *quicDemux) endUDPFlow(from flowKey, u *udpFlow, c cause) {
 
 func (d *quicDemux) removeUDPFlow(from flowKey, u *udpFlow, c cause, deadline time.Time) {
 	d.mu.Lock()
-	if u.closed.Load() {
+	conns := u.ending
+	if u.closed.Load() && !c.immediate() {
 		d.mu.Unlock()
 		return
 	}
-	if flow := d.flows[from]; flow != nil && flow.udp[u.id] == u {
-		delete(flow.udp, u.id)
-		if c != causeIdle {
-			flow.lastSeen = time.Now()
+	if !u.closed.Load() {
+		if flow := d.flows[from]; flow != nil && flow.udp[u.id] == u {
+			delete(flow.udp, u.id)
+			if c != causeIdle {
+				flow.lastSeen = time.Now()
+			}
+			d.udps--
 		}
-		d.udps--
+		conns = u.endLocked()
 	}
-	conns := u.endLocked()
 	d.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, conn := range conns {
-		wg.Go(func() { closeLegBy(conn, deadline) })
+		wg.Go(func() { endLeg(conn, c, deadline) })
 	}
 	wg.Wait()
 }
 
-func closeLegBy(conn net.Conn, deadline time.Time) {
-	if cb, ok := conn.(interface{ closeBy(time.Time) error }); ok {
-		_ = cb.closeBy(deadline)
+func endLeg(conn net.Conn, cs cause, deadline time.Time) {
+	if e, ok := conn.(interface{ endBy(cause, time.Time) error }); ok {
+		_ = e.endBy(cs, deadline)
 		return
 	}
 	_ = conn.Close()

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -531,4 +532,160 @@ func TestShutdown_WaitsForTheSocketOfAClosingDatagramFlow(t *testing.T) {
 	<-leg.closing
 	require.NoError(t, p.Shutdown(context.Background()))
 	assert.True(t, leg.closed.Load(), "Shutdown returned before the socket of the flow closed")
+}
+
+func TestClose_DoesNotWaitForAPeerThatNeverCloses(t *testing.T) {
+	peers := map[string]func(*testing.T) (*Proxy, <-chan clientEnd){
+		"client of a CONNECT-UDP tunnel over HTTP/1.1": idleTunnelClient,
+		"CONNECT-UDP proxy over HTTP/1.1":              idleConnectUDPProxy,
+		"HTTP/2 proxy":                                 idleHTTP2Proxy,
+		"SOCKS5 UDP association":                       idleSOCKS5Proxy,
+	}
+	closers := map[string]func(p *Proxy) time.Time{
+		"Close": func(p *Proxy) time.Time {
+			start := time.Now()
+			_ = p.Close()
+			return start
+		},
+		"Session.Close": func(p *Proxy) time.Time {
+			start := time.Now()
+			for s := range p.Sessions() {
+				_ = s.Close()
+			}
+			return start
+		},
+		"Shutdown past its context": func(p *Proxy) time.Time {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_ = p.Shutdown(ctx)
+			done, _ := ctx.Deadline()
+			return done
+		},
+	}
+	for peer, connect := range peers {
+		for method, closeAll := range closers {
+			if peer == "HTTP/2 proxy" && method == "Session.Close" {
+				continue // The sessions share the connection to the proxy, which outlives them.
+			}
+			t.Run(peer+"/"+method, func(t *testing.T) {
+				p, told := connect(t)
+				start := closeAll(p)
+				assert.Less(t, time.Since(start), closeTimeout-50*time.Millisecond, "waited for the peer to close")
+				select {
+				case end := <-told:
+					assert.NoError(t, end.err, "the peer did not get a normal end")
+				case <-time.After(3 * time.Second):
+					t.Fatal("the peer was not told of the close")
+				}
+			})
+		}
+	}
+}
+
+func idleTunnelClient(t *testing.T) (*Proxy, <-chan clientEnd) {
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	p := testProxyWithCA(t, ca)
+	origin := udpEchoOrigin(t)
+	p.MustAdd[UDP](origin.String(), forwardDatagram)
+	client, _, err := openTunnelsH1(t, startTLSFront(t, p, ca, "http/1.1"), ca)(origin.String(), nil)
+	require.NoError(t, err)
+	waitForSessions(t, p, 1)
+	told := make(chan clientEnd, 1)
+	go func() {
+		err := client.streamEnd(3 * time.Second)
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		told <- clientEnd{err: err}
+	}()
+	return p, told
+}
+
+func udpFlowThrough(t *testing.T, proxy string) *Proxy {
+	origin := udpEchoOrigin(t)
+	tr := DefaultTransport()
+	tr.Proxy = fixedProxy(proxy)
+	p := testProxy(t, WithTransport(tr))
+	p.MustAdd[UDP](origin.String(), forwardDatagram)
+	client, _ := udpClient(t)
+	sendTo(t, client, startQUICRedirected(t, p, origin), "x")
+	return p
+}
+
+func idleConnectUDPProxy(t *testing.T) (*Proxy, <-chan clientEnd) {
+	up := startH1Upstream(t, nil, upgraded101)
+	p := udpFlowThrough(t, "http://"+up.addr)
+	peer := <-up.conns
+	t.Cleanup(func() { _ = peer.conn.Close() })
+	_, err := peer.br.ReadByte()
+	require.NoError(t, err)
+	return p, readToEnd(peer.br)
+}
+
+func idleSOCKS5Proxy(t *testing.T) (*Proxy, <-chan clientEnd) {
+	up, relay := newSOCKSUpstream(t), listenUDP(t, "127.0.0.1:0")
+	p := udpFlowThrough(t, up.url(""))
+	w := up.greeted()
+	w.want(5, 3, 0, 1, 0, 0, 0, 0, 0, 0)
+	w.write([]byte{5, 0, 0}, socksAddrBytes(addrPort(relay.LocalAddr())))
+	readRelay(t, relay)
+	return p, readToEnd(w.conn)
+}
+
+func idleHTTP2Proxy(t *testing.T) (*Proxy, <-chan clientEnd) {
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	cert, err := ca.Leaf("127.0.0.1")
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	told := make(chan clientEnd, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		tc := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{*cert}, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
+		h2Peer(t, &toldConn{Conn: tc, told: told})
+	}()
+	tr := DefaultTransport()
+	tr.Proxy = fixedProxy("https://" + ln.Addr().String())
+	tr.RootCAs = poolOf(ca)
+	p := testProxy(t, WithTransport(tr))
+	p.MustAdd[TCP]("origin.test:22", func(c *TCPCtx) error { return c.Relay() })
+	c, err := net.Dial("tcp", startProxy(t, p))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	_, err = io.WriteString(c, "CONNECT origin.test:22 HTTP/1.1\r\nHost: origin.test:22\r\n\r\n")
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Eventually(t, func() bool {
+		up := p.srv.fwd.up
+		up.mu.Lock()
+		defer up.mu.Unlock()
+		return len(up.h2conns) == 1
+	}, 3*time.Second, time.Millisecond)
+	return p, told
+}
+
+// toldConn reports the end its reader got.
+type toldConn struct {
+	net.Conn
+	told chan<- clientEnd
+}
+
+func (c *toldConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		c.told <- clientEnd{err: err}
+		return n, io.EOF
+	}
+	return n, nil
 }

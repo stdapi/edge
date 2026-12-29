@@ -5410,3 +5410,47 @@ func TestConn_CloseByEndsTheReadPastTheEndAtItsDeadline(t *testing.T) {
 	require.NoError(t, c.CloseBy(start.Add(closeTimeout/4)))
 	assert.Less(t, time.Since(start), closeTimeout/2)
 }
+
+func TestConn_CloseNowDoesNotReadPastItsGOAWAY(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closing=%t", closing), func(t *testing.T) {
+			cli, srv := tcpPair(t)
+			goneAway := make(chan struct{})
+			go func() {
+				peer, err := startFakePeer(srv)
+				if err != nil {
+					return
+				}
+				// The peer reads and never ends its side.
+				for {
+					f, err := peer.fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					if _, ok := f.(*http2.GoAwayFrame); ok {
+						close(goneAway)
+					}
+				}
+			}()
+			c, err := Client(cli, 0)
+			require.NoError(t, err)
+			select {
+			case <-c.settingsSeen:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the client never saw the peer's SETTINGS")
+			}
+			if closing {
+				go func() { _ = c.Close() }()
+				<-goneAway
+			}
+			start := time.Now()
+			require.NoError(t, c.CloseNow(start.Add(closeTimeout)))
+			assert.Less(t, time.Since(start), closeTimeout/2)
+			select {
+			case <-goneAway:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the peer got no GOAWAY")
+			}
+		})
+	}
+}

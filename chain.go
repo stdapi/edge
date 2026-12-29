@@ -184,7 +184,7 @@ func (u *upstreamDialer) dialRaw(ctx context.Context, network, addr string) (net
 	return tc, nil
 }
 
-func (u *upstreamDialer) close(deadline time.Time) {
+func (u *upstreamDialer) close(cs cause, deadline time.Time) {
 	u.mu.Lock()
 	u.closed = true
 	u.mu.Unlock()
@@ -210,18 +210,22 @@ func (u *upstreamDialer) close(deadline time.Time) {
 	u.liveMu.Unlock()
 	var wg sync.WaitGroup
 	for _, qc := range quics {
-		wg.Go(func() { _ = closeQUIC(qc, failedCode(qc), deadline) })
+		wg.Go(func() { _ = closeQUIC(qc, failedCode(qc), cs, deadline) })
 	}
 	wg.Wait()
 
 	for _, cc := range conns {
 		wg.Go(func() { _ = cc.CloseWithError(h3NoError, "") })
 	}
+	closeH2 := (*h2tunnel.Conn).CloseBy
+	if cs.immediate() {
+		closeH2 = (*h2tunnel.Conn).CloseNow
+	}
 	for _, cc := range h2conns {
-		wg.Go(func() { _ = cc.CloseBy(deadline) })
+		wg.Go(func() { _ = closeH2(cc, deadline) })
 	}
 	for _, cc := range draining {
-		wg.Go(func() { _ = cc.CloseBy(deadline) })
+		wg.Go(func() { _ = closeH2(cc, deadline) })
 	}
 	wg.Wait()
 	_ = u.h3.Close()
@@ -363,7 +367,7 @@ func (u *upstreamDialer) quicOn(ctx context.Context, sock net.Conn, addr string,
 		// socket does with a read deadline. A chained exit under it gets the form of the end
 		// of the connection, and the connection stays the dialer's until the exit ended.
 		if quicCleanEnd(context.Cause(conn.Context())) {
-			closeLegBy(sock, leg.by())
+			endLeg(sock, causeReturned, leg.by())
 		} else {
 			abort(sock)
 		}
@@ -398,7 +402,7 @@ var quicLegs sync.Map
 // isExit reports whether sock has an end of its own, as a chained exit, a CONNECT-UDP tunnel or
 // a SOCKS5 association, has.
 func isExit(sock net.Conn) bool {
-	_, ok := sock.(interface{ closeBy(time.Time) error })
+	_, ok := sock.(interface{ endBy(cause, time.Time) error })
 	return ok
 }
 
@@ -431,14 +435,19 @@ func (l *quicLeg) arm(deadline time.Time) {
 	})
 }
 
-func closeQUIC(qc *quic.Conn, code quic.ApplicationErrorCode, deadline time.Time) error {
+func closeQUIC(qc *quic.Conn, code quic.ApplicationErrorCode, cs cause, deadline time.Time) error {
 	v, ok := quicLegs.Load(qc)
 	if !ok {
 		return qc.CloseWithError(code, "")
 	}
 	leg := v.(*quicLeg)
 	leg.arm(deadline)
-	go func() { _ = qc.CloseWithError(code, "") }()
+	go func() {
+		_ = qc.CloseWithError(code, "")
+		if cs.immediate() && quicCleanEnd(context.Cause(qc.Context())) {
+			endLeg(leg.sock, cs, deadline)
+		}
+	}()
 	waitUntil(leg.done, deadline)
 	return nil
 }
@@ -1503,9 +1512,12 @@ func (c *connectUDPConn) Close() error {
 	return nil
 }
 
-func (c *connectUDPConn) closeBy(deadline time.Time) error {
+func (c *connectUDPConn) endBy(cs cause, deadline time.Time) error {
+	if cs.immediate() {
+		return c.pipe.endBy(cs, deadline)
+	}
 	var err error
-	c.closeOnce.Do(func() { err = c.pipe.closeBy(deadline) })
+	c.closeOnce.Do(func() { err = c.pipe.endBy(cs, deadline) })
 	return err
 }
 

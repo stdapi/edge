@@ -2538,7 +2538,7 @@ func exitDialer(t *testing.T, ca *CA) *upstreamDialer {
 	tr.RootCAs = poolOf(ca)
 	tr.TLSHandshakeTimeout = 2 * time.Second
 	u := newUpstreamDialer(tr)
-	t.Cleanup(func() { u.close(time.Now().Add(flushTimeout)) })
+	t.Cleanup(func() { u.close(causeShutdown, time.Now().Add(flushTimeout)) })
 	return u
 }
 

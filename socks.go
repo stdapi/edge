@@ -525,5 +525,5 @@ func (a *socksAssociation) send(b []byte) error {
 func (a *socksAssociation) setReadDeadline(t time.Time) error  { return a.conn.SetReadDeadline(t) }
 func (a *socksAssociation) setWriteDeadline(t time.Time) error { return a.conn.SetWriteDeadline(t) }
 func (a *socksAssociation) close() error                       { return a.conn.Close() }
-func (a *socksAssociation) closeBy(time.Time) error            { return a.conn.Close() }
+func (a *socksAssociation) endBy(cause, time.Time) error       { return a.conn.Close() }
 func (a *socksAssociation) fail()                              { _ = a.conn.Close() }

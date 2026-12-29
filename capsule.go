@@ -54,8 +54,7 @@ type tunnelPipe interface {
 	setWriteDeadline(t time.Time) error
 	// close ends the pipe in both directions and unblocks recv and send.
 	close() error
-	// closeBy is close within deadline.
-	closeBy(deadline time.Time) error
+	endBy(cs cause, deadline time.Time) error
 	// fail ends the pipe at once with its failed end. A closer calls it only before the normal
 	// end of the pipe began.
 	fail()
@@ -376,7 +375,7 @@ func (p *datagramPipe) abort() {
 	p.str.CancelRead(quic.StreamErrorCode(http3.ErrCodeMessageError))
 }
 
-func (p *datagramPipe) closeBy(time.Time) error { return p.close() }
+func (p *datagramPipe) endBy(cause, time.Time) error { return p.close() }
 
 func (p *datagramPipe) fail() {
 	p.closeOnce.Do(func() {
@@ -544,11 +543,11 @@ func (p *capsulePipe) setWriteDeadline(t time.Time) error { return p.conn.SetWri
 
 func (p *capsulePipe) fail() { abort(p.conn) }
 
-func (p *capsulePipe) close() error { return p.closeBy(time.Now().Add(flushTimeout)) }
+func (p *capsulePipe) close() error { return p.endBy(causeReturned, time.Now().Add(flushTimeout)) }
 
-func (p *capsulePipe) closeBy(deadline time.Time) error {
+func (p *capsulePipe) endBy(cs cause, deadline time.Time) error {
 	if p.socket {
-		closeNormallyBy(p.conn, deadline)
+		endConn(p.conn, datagramFlow, cs, deadline)
 		return nil
 	}
 	if cw, ok := p.conn.(closeWriter); ok {

@@ -203,11 +203,16 @@ func (c *socks5UDPConn) Close() error {
 	return nil
 }
 
-func (c *socks5UDPConn) closeBy(deadline time.Time) error {
-	c.closeOnce.Do(func() {
+func (c *socks5UDPConn) endBy(cs cause, deadline time.Time) error {
+	end := func() {
 		_ = c.sock.Close()
-		closeNormallyBy(c.ctrl, deadline)
-	})
+		endConn(c.ctrl, datagramFlow, cs, deadline)
+	}
+	if cs.immediate() {
+		end()
+		return nil
+	}
+	c.closeOnce.Do(end)
 	return nil
 }
 

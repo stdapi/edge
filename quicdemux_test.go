@@ -2055,14 +2055,14 @@ type legEndRecorder struct {
 	aborted  atomic.Bool
 }
 
-func (c *legEndRecorder) closeBy(deadline time.Time) error {
+func (c *legEndRecorder) endBy(_ cause, deadline time.Time) error {
 	c.deadline.Store(&deadline)
 	return nil
 }
 func (c *legEndRecorder) Close() error { c.closed.Store(true); return nil }
 func (c *legEndRecorder) Abort()       { c.aborted.Store(true) }
 
-func TestUDPFlow_CloserEndsTheLegsByTheirCloseByWithItsDeadline(t *testing.T) {
+func TestUDPFlow_CloserEndsItsLegsWithinItsDeadline(t *testing.T) {
 	pc, err := loopbackUDP()
 	require.NoError(t, err)
 	d, err := newQUICDemux(testProxy(t), pc)

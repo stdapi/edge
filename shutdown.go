@@ -39,10 +39,10 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	err := p.srv.stopAccepting()
 	p.srv.announceShutdown()
 	if werr := p.srv.waitIdle(ctx); werr != nil {
-		p.srv.close(closeTimeout)
+		p.srv.close(causeClosed, closeTimeout)
 		return werr
 	}
-	p.srv.close(flushTimeout)
+	p.srv.close(causeShutdown, flushTimeout)
 	return err
 }
 
@@ -52,7 +52,7 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 // may be lost. For a graceful shutdown, use Shutdown.
 func (p *Proxy) Close() error {
 	err := p.srv.stopAccepting()
-	p.srv.close(closeTimeout)
+	p.srv.close(causeClosed, closeTimeout)
 	return err
 }
 
@@ -135,7 +135,7 @@ func (s *server) closeIdle(since time.Time) (allClosed bool) {
 	return allClosed
 }
 
-func (s *server) close(timeout time.Duration) {
+func (s *server) close(cs cause, timeout time.Duration) {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		close(s.closed)
@@ -172,7 +172,7 @@ func (s *server) close(timeout time.Duration) {
 			closing.Go(d.close)
 		}
 		closing.Wait()
-		s.fwd.close(time.Now().Add(timeout))
+		s.fwd.close(cs, time.Now().Add(timeout))
 	})
 }
 

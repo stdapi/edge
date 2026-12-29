@@ -192,10 +192,10 @@ func (c *QUICCtx) close() {
 	if c.acceptCancel != nil {
 		c.acceptCancel()
 	}
-	c.endLegs(false, time.Now().Add(flushTimeout))
+	c.endLegs(causeReturned, time.Now().Add(flushTimeout))
 }
 
-func (c *QUICCtx) endLegs(failed bool, deadline time.Time) {
+func (c *QUICCtx) endLegs(cs cause, deadline time.Time) {
 	c.mu.Lock()
 	c.closed = true
 	legs := c.extra
@@ -206,10 +206,10 @@ func (c *QUICCtx) endLegs(failed bool, deadline time.Time) {
 	var wg sync.WaitGroup
 	for _, conn := range legs {
 		code := noErrorCode(conn)
-		if failed {
+		if formOf(framed, cs) == formFailed {
 			code = failedCode(conn)
 		}
-		wg.Go(func() { _ = closeQUIC(conn, code, deadline) })
+		wg.Go(func() { _ = closeQUIC(conn, code, cs, deadline) })
 	}
 	wg.Wait()
 }
@@ -490,15 +490,15 @@ func closePeer(to *quic.Conn, err error, streams *atomic.Int64, accepted bool) {
 		if accepted && appErr.ErrorCode == noErrorCode(to) {
 			waitPeerClose(to, deadline)
 		}
-		_ = closeQUIC(to, appErr.ErrorCode, deadline)
+		_ = closeQUIC(to, appErr.ErrorCode, causePeer, deadline)
 		return
 	}
 	if _, idle := errors.AsType[*quic.IdleTimeoutError](err); idle && !inFlight {
 		if accepted {
 			waitPeerClose(to, deadline)
 		}
-		_ = closeQUIC(to, noErrorCode(to), deadline)
+		_ = closeQUIC(to, noErrorCode(to), causePeer, deadline)
 		return
 	}
-	_ = closeQUIC(to, failedCode(to), deadline)
+	_ = closeQUIC(to, failedCode(to), causePeer, deadline)
 }

@@ -387,5 +387,5 @@ func TestForward_EvictedPoolIsEndedWithTheForwarder(t *testing.T) {
 	f.mu.Unlock()
 	require.False(t, listed)
 	require.Contains(t, f.retired[:], first, "the forwarder forgot a pool to which connections in flight return")
-	f.close(time.Now())
+	f.close(causeShutdown, time.Now())
 }
