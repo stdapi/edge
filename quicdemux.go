@@ -201,11 +201,12 @@ type quicDemux struct {
 	intercepts map[interceptKey]*quicIntercept
 	// raw holds the QUIC connections a [QUIC] handler is serving, what a shutdown waits on.
 	// accepted holds every connection taken off a listener until it is done with, what a
-	// cut closes.
+	// cut closes, with the unit it carries. It outlives the place of the connection on its
+	// client's flow, which the peer or the closer ends first.
 	raw      map[*quic.Conn]struct{}
-	accepted map[*quic.Conn]struct{}
-	// ending lists the datagram flows taken off their client's flow, by eviction or at
-	// udpFlowIdle, until their closer ended, so the drain and the cut find them, I5.
+	accepted map[*quic.Conn]acceptedUnit
+	// ending lists the datagram flows taken off their client's flow until their closer ended,
+	// so the drain, the cut and the end of their tunnel find them, I5.
 	ending map[*udpFlow]flowKey
 
 	wg sync.WaitGroup
@@ -234,6 +235,13 @@ type quicDemux struct {
 	// exactOrigins is set when pc reads each datagram's destination from the datagram itself,
 	// exact enough to attribute it by.
 	exactOrigins bool
+}
+
+// acceptedUnit is the session of an accepted connection, nil until accept placed it, and the
+// flow it arrived on.
+type acceptedUnit struct {
+	sess *Session
+	from flowKey
 }
 
 // flowKey identifies one client socket by its address, and by the CONNECT-UDP tunnel when the
@@ -730,6 +738,25 @@ func (d *quicDemux) appendSessions(own, inner []*Session) ([]*Session, []*Sessio
 	return own, inner
 }
 
+// appendAccepted adds to own and inner, as appendSessions does, the sessions of the accepted
+// connections until they are done with. One taken off its client's flow, by its peer or by its
+// closer, may still have a handler, origin legs or a closer that run, and is no longer among
+// those appendSessions adds. The others are added by both.
+func (d *quicDemux) appendAccepted(own, inner []*Session) ([]*Session, []*Session) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, unit := range d.accepted {
+		switch {
+		case unit.sess == nil:
+		case unit.from.tunnel != nil:
+			inner = append(inner, unit.sess)
+		default:
+			own = append(own, unit.sess)
+		}
+	}
+	return own, inner
+}
+
 func newQUICDemux(p *Proxy, pc net.PacketConn) (*quicDemux, error) {
 	d := &quicDemux{
 		p:         p,
@@ -737,7 +764,7 @@ func newQUICDemux(p *Proxy, pc net.PacketConn) (*quicDemux, error) {
 		flows:     make(map[flowKey]*quicFlow),
 		ending:    make(map[*udpFlow]flowKey),
 		raw:       make(map[*quic.Conn]struct{}),
-		accepted:  make(map[*quic.Conn]struct{}),
+		accepted:  make(map[*quic.Conn]acceptedUnit),
 		done:      make(chan struct{}),
 		maxStacks: maxIntercepts,
 	}
@@ -974,7 +1001,7 @@ func (d *quicDemux) acceptLoop(it *quicIntercept) {
 		d.mu.Lock()
 		closing := d.closing.Load()
 		if !closing {
-			d.accepted[qc] = struct{}{}
+			d.accepted[qc] = acceptedUnit{}
 		}
 		d.mu.Unlock()
 		if closing {
@@ -1192,6 +1219,9 @@ func (d *quicDemux) accept(c *quic.Conn) *Session {
 	}
 	conn.qc = c
 	sess := conn.sess
+	if _, ok := d.accepted[c]; ok {
+		d.accepted[c] = acceptedUnit{sess: sess, from: from}
+	}
 	d.mu.Unlock()
 
 	if sess != nil {
@@ -2095,6 +2125,7 @@ func (d *quicDemux) removeUDPFlow(from flowKey, u *udpFlow, c cause, deadline ti
 		d.udps--
 	}
 	conns := u.endLocked()
+	d.ending[u] = from
 	d.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, conn := range conns {

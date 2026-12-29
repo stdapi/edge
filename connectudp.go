@@ -706,6 +706,17 @@ func (t *connectUDPTunnel) closeInner(c cause, deadline time.Time) {
 			}
 		}
 	}
+	// Those off the flow whose handler or closer still runs end before the tunnel too.
+	for u, from := range d.ending {
+		if from == t.key && u.sess != nil {
+			sessions = append(sessions, u.sess)
+		}
+	}
+	for _, unit := range d.accepted {
+		if unit.from == t.key && unit.sess != nil {
+			sessions = append(sessions, unit.sess)
+		}
+	}
 	d.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, sess := range sessions {

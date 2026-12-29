@@ -2008,6 +2008,7 @@ func (s *server) cutAll() {
 	var inner []*Session
 	for _, d := range demuxes {
 		sessions, inner = d.appendSessions(sessions, inner)
+		sessions, inner = d.appendAccepted(sessions, inner)
 	}
 	s.requests.cutAll()
 	s.cutCancel(errCut)

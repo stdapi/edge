@@ -16,6 +16,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -2137,4 +2138,141 @@ func TestUDPFlow_FlowTakenOffItsClientStaysRegisteredUntilItsCloserEnded(t *test
 	own, _ = d.appendSessions(nil, nil)
 	require.NotContains(t, own, sess)
 	require.False(t, d.serving())
+}
+
+// replyAndReturn answers the first stream of a connection and returns, which leaves the reply to
+// the normal end of the connection. returned is closed as the handler returns.
+func replyAndReturn(returned chan struct{}) QUIC {
+	return func(c *QUICCtx) error {
+		defer close(returned)
+		st, err := c.Conn().AcceptStream(c.Context())
+		if err != nil {
+			return err
+		}
+		if _, err := io.ReadAll(st); err != nil {
+			return err
+		}
+		if _, err := st.Write([]byte("reply")); err != nil {
+			return err
+		}
+		return st.Close()
+	}
+}
+
+func TestQUIC_CutWaitsForTheNormalEndOfAReturnedHandler(t *testing.T) {
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	p, err := New(WithCA(ca))
+	require.NoError(t, err)
+	returned := make(chan struct{})
+	p.MustAdd[QUIC](h3Authority, replyAndReturn(returned))
+	conn := dialRawQUIC(t, startQUIC(t, p), ca, "raw")
+	st, err := conn.OpenStreamSync(t.Context())
+	require.NoError(t, err)
+	_, err = st.Write([]byte("request"))
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	<-returned
+	time.Sleep(alertWriteTimeout / 10)
+	ended := make(chan error, 1)
+	go func() { ended <- p.Close() }()
+	// The client reads within the T the normal end leaves it.
+	time.Sleep(alertWriteTimeout / 4)
+	b, err := io.ReadAll(st)
+	assert.NoError(t, err, "the cut dropped the reply of a handler that returned before it")
+	assert.Equal(t, "reply", string(b))
+	_ = conn.CloseWithError(0, "")
+	require.NoError(t, <-ended)
+}
+
+func TestQUIC_CutEndsTheOriginLegsOfAClientThatLeft(t *testing.T) {
+	originCA, err := GenerateCA()
+	require.NoError(t, err)
+	origin, origins := rawQUICOrigin(t, originCA, h3Authority)
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	tr := DefaultTransport()
+	tr.RootCAs = poolOf(originCA)
+	p, err := New(WithCA(ca), WithTransport(tr))
+	require.NoError(t, err)
+	left, returned := make(chan struct{}), make(chan struct{})
+	p.MustAdd[QUIC](h3Authority, func(c *QUICCtx) error {
+		defer close(returned)
+		up, derr := c.Dial()
+		if derr != nil {
+			return derr
+		}
+		<-c.Context().Done()
+		close(left)
+		// What the origin still sends is read past the end of the client.
+		_, derr = up.AcceptStream(context.Background())
+		return derr
+	})
+	conn := dialRawQUIC(t, startQUICRedirected(t, p, origin), ca, "raw")
+	oc := <-origins
+	require.NoError(t, conn.CloseWithError(0, ""))
+	<-left
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	require.NoError(t, p.Close())
+	assert.Less(t, time.Since(start), alertWriteTimeout/2, "the cut waited for a handler whose legs it did not end")
+	<-returned
+	select {
+	case <-oc.Context().Done():
+	case <-time.After(alertWriteTimeout):
+		t.Fatal("the cut left the origin leg open")
+	}
+	var appErr *quic.ApplicationError
+	require.ErrorAs(t, context.Cause(oc.Context()), &appErr)
+	assert.EqualValues(t, 0, appErr.ErrorCode, "the cut gave the origin leg its failed end")
+}
+
+type slowCloseConn struct {
+	net.Conn
+	closing chan struct{}
+	closed  atomic.Bool
+}
+
+func (c *slowCloseConn) Close() error {
+	close(c.closing)
+	time.Sleep(alertWriteTimeout / 2)
+	err := c.Conn.Close()
+	c.closed.Store(true)
+	return err
+}
+
+func TestTransparentUDP_StopWaitsForAFlowSessionCloseIsEnding(t *testing.T) {
+	for name, stop := range map[string]func(*Proxy) error{
+		"drain": func(p *Proxy) error { return p.Shutdown(context.Background()) },
+		"cut":   (*Proxy).Close,
+	} {
+		t.Run(name, func(t *testing.T) {
+			origin := udpEchoOrigin(t)
+			legs := make(chan *slowCloseConn, 1)
+			tr := DefaultTransport()
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				leg := &slowCloseConn{Conn: c, closing: make(chan struct{})}
+				legs <- leg
+				return leg, nil
+			}
+			p, err := New(WithTransport(tr))
+			require.NoError(t, err)
+			p.MustAdd[UDP](origin.String(), func(c *DatagramCtx) error { return c.Forward() })
+			addr := startQUICRedirected(t, p, origin)
+			client, _ := udpClient(t)
+			sendTo(t, client, addr, "hello")
+			_, err = readDatagram(t, client, 3*time.Second)
+			require.NoError(t, err)
+			leg := <-legs
+			sess := waitForSessions(t, p, 1)[0]
+			go func() { _ = sess.Close() }()
+			<-leg.closing
+			require.NoError(t, stop(p))
+			assert.True(t, leg.closed.Load(), "the proxy stopped before the socket of the flow closed")
+		})
+	}
 }

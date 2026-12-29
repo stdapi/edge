@@ -5808,3 +5808,37 @@ func TestConnectUDP_TunnelEndDuringTheSessionCloseOfAnInnerConnectionInItsHandsh
 		})
 	}
 }
+
+func TestConnectUDP_TunnelEndWaitsForTheNormalEndOfAnInnerConnection(t *testing.T) {
+	p, ca, front, origin := masqueProxy(t)
+	returned := make(chan struct{})
+	p.MustAdd[QUIC](h3Authority, replyAndReturn(returned))
+	cc := masqueClient(t, front, ca)
+	pconn, _, err := openQuietTunnel(t, cc, front, net.JoinHostPort(h3Authority, fmt.Sprint(origin.Port())))
+	require.NoError(t, err)
+	conn, err := quic.Dial(t.Context(), pconn, net.UDPAddrFromAddrPort(origin),
+		&tls.Config{ServerName: h3Authority, RootCAs: poolOf(ca), NextProtos: []string{"raw"}, MinVersion: tls.VersionTLS13},
+		&quic.Config{HandshakeIdleTimeout: 3 * time.Second, InitialPacketSize: 1200, DisablePathMTUDiscovery: true})
+	require.NoError(t, err)
+	st, err := conn.OpenStreamSync(t.Context())
+	require.NoError(t, err)
+	_, err = st.Write([]byte("request"))
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	<-returned
+	time.Sleep(alertWriteTimeout / 10)
+	for s := range p.Sessions() {
+		if s.Tunnel() {
+			require.NoError(t, s.Close())
+		}
+	}
+	select {
+	case <-conn.Context().Done():
+	case <-time.After(alertWriteTimeout):
+		t.Fatal("the tunnel ended with no CONNECTION_CLOSE for the connection it carried")
+	}
+	var appErr *quic.ApplicationError
+	require.ErrorAs(t, context.Cause(conn.Context()), &appErr)
+	assert.True(t, appErr.Remote)
+	assert.EqualValues(t, 0, appErr.ErrorCode)
+}
