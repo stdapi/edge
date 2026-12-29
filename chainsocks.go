@@ -195,8 +195,6 @@ func (c *socks5UDPConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// Close returns at once, as the Close of a socket does. A closer ends the association with
-// closeBy or Abort.
 func (c *socks5UDPConn) Close() error {
 	c.closeOnce.Do(func() {
 		_ = c.sock.Close()
@@ -205,8 +203,6 @@ func (c *socks5UDPConn) Close() error {
 	return nil
 }
 
-// closeBy ends the association by deadline, its control connection with the normal end of TCP,
-// docs/lifecycle.md End forms, Datagram flow.
 func (c *socks5UDPConn) closeBy(deadline time.Time) error {
 	c.closeOnce.Do(func() {
 		_ = c.sock.Close()
@@ -215,7 +211,6 @@ func (c *socks5UDPConn) closeBy(deadline time.Time) error {
 	return nil
 }
 
-// Abort ends the association at once, its control connection with the failed end of TCP.
 func (c *socks5UDPConn) Abort() {
 	c.closeOnce.Do(func() {
 		_ = c.sock.Close()

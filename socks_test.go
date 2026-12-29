@@ -1947,54 +1947,6 @@ func TestSOCKS5_EveryRefusalIsReadBeforeTheEnd(t *testing.T) {
 	}
 }
 
-func TestSOCKS5_RequestReadDuringTheDrainIsRefused(t *testing.T) {
-	p := testProxy(t)
-	var ran atomic.Bool
-	p.MustAdd[TCP]("[127.0.0.0/8]", func(*TCPCtx) error {
-		ran.Store(true)
-		return nil
-	})
-	conn, err := net.Dial("tcp", startSOCKS5(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err = conn.Write([]byte{0x05, 0x01, 0x00})
-	require.NoError(t, err)
-	_, err = io.ReadFull(conn, make([]byte, 2))
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	go func() { _ = p.Shutdown(ctx) }()
-	time.Sleep(200 * time.Millisecond)
-	_, err = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 9})
-	require.NoError(t, err)
-	reply := make([]byte, 10)
-	_, err = io.ReadFull(conn, reply)
-	require.NoError(t, err)
-	assert.EqualValues(t, 0x01, reply[1])
-	assert.False(t, ran.Load())
-}
-
-func TestSOCKS5_DrainKeepsAnAssociationAndItsNewFlows(t *testing.T) {
-	first, second := udpEcho(t), udpEcho(t)
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p, err := New(WithCA(ca), WithProxyAuth(testBasic()))
-	require.NoError(t, err)
-	p.MustAdd[UDP]("[127.0.0.0/8]", forwardDatagram)
-	client := associate(t, startSOCKS5(t, p), "alice", "secret")
-	body, _ := echoThroughSOCKS(t, client, net.UDPAddrFromAddrPort(first), "before")
-	require.Equal(t, "before", body)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	go func() { _ = p.Shutdown(ctx) }()
-	time.Sleep(200 * time.Millisecond)
-	body, _ = echoThroughSOCKS(t, client, net.UDPAddrFromAddrPort(second), "during")
-	assert.Equal(t, "during", body, "a new flow of an association admitted before the drain")
-}
-
 func TestSOCKS5_SilentClientIsRefusedAtTheReadHeaderTimeout(t *testing.T) {
 	p := testProxy(t, WithReadHeaderTimeout(200*time.Millisecond))
 	conn, err := net.Dial("tcp", startSOCKS5(t, p))

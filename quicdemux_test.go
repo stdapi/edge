@@ -562,7 +562,7 @@ func TestQUIC_IncompleteClientHelloIsRefusedAtItsTTL(t *testing.T) {
 	var d *quicDemux
 	require.Eventually(t, func() bool {
 		p.srv.mu.Lock()
-		for dm := range p.srv.quics {
+		for dm := range p.srv.demuxes {
 			d = dm
 		}
 		p.srv.mu.Unlock()
@@ -584,7 +584,7 @@ func TestQUIC_IncompleteClientHelloIsRefusedAtItsTTL(t *testing.T) {
 	assert.EqualValues(t, quic.ConnectionRefused, wantCloseBack(t, client, a, 5*time.Second))
 }
 
-func TestQUIC_CutRefusesAConnectionStillBeingPlaced(t *testing.T) {
+func TestQUIC_CloseRefusesAConnectionStillBeingPlaced(t *testing.T) {
 	p := testProxy(t)
 	p.MustAdd(h3Authority+"/", okHandler)
 	addr := startQUIC(t, p)
@@ -594,7 +594,7 @@ func TestQUIC_CutRefusesAConnectionStillBeingPlaced(t *testing.T) {
 	require.Eventually(t, func() bool {
 		p.srv.mu.Lock()
 		defer p.srv.mu.Unlock()
-		for d := range p.srv.quics {
+		for d := range p.srv.demuxes {
 			d.mu.Lock()
 			n := d.sniffing
 			d.mu.Unlock()
@@ -620,10 +620,10 @@ func TestQUIC_SessionCloseEndsAConnectionInItsHandshake(t *testing.T) {
 
 	sess := waitForSessions(t, p, 1)[0]
 	require.NoError(t, sess.Close())
-	deadline := time.Now().Add(2 * alertWriteTimeout)
+	deadline := time.Now().Add(2 * flushTimeout)
 	for {
 		dg, err := readDatagram(t, client, time.Until(deadline))
-		require.NoError(t, err, "no CONNECTION_CLOSE within T")
+		require.NoError(t, err, "no CONNECTION_CLOSE within flushTimeout")
 		frames, ok := openServerInitial(a.version, a.dcid, []byte(dg))
 		if !ok {
 			continue
@@ -1430,7 +1430,7 @@ func oracleTwoTunnels(t *testing.T) ([]byte, quic.StatelessResetKey, net.PacketC
 func stackResetKey(t *testing.T, p *Proxy, match func(d *quicDemux, key interceptKey) bool) quic.StatelessResetKey {
 	t.Helper()
 	p.srv.mu.Lock()
-	demuxes := slices.Collect(maps.Keys(p.srv.quics))
+	demuxes := slices.Collect(maps.Keys(p.srv.demuxes))
 	p.srv.mu.Unlock()
 	var keys []quic.StatelessResetKey
 	for _, d := range demuxes {
@@ -1982,7 +1982,7 @@ func TestQUIC_ConnectionRefusedAtItsTTLHoldsNoBuffer(t *testing.T) {
 	var d *quicDemux
 	require.Eventually(t, func() bool {
 		p.srv.mu.Lock()
-		for dm := range p.srv.quics {
+		for dm := range p.srv.demuxes {
 			d = dm
 		}
 		p.srv.mu.Unlock()
@@ -2018,46 +2018,34 @@ func TestQUIC_ConnectionRefusedAtItsTTLHoldsNoBuffer(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond, "a refused connection keeps its buffers")
 }
 
-func TestQUICDemux_CutRefusesANewConnection(t *testing.T) {
-	for _, phase := range []string{"drain", "cut"} {
-		t.Run(phase, func(t *testing.T) {
-			ca, err := GenerateCA()
-			require.NoError(t, err)
-			p, err := New(WithCA(ca))
-			require.NoError(t, err)
-			p.MustAdd[QUIC](h3Authority, relayQUIC)
-			addr := startQUIC(t, p)
-			var d *quicDemux
-			require.Eventually(t, func() bool {
-				p.srv.mu.Lock()
-				defer p.srv.mu.Unlock()
-				for dm := range p.srv.quics {
-					d = dm
-				}
-				return d != nil
-			}, 5*time.Second, 10*time.Millisecond)
-			if phase == "drain" {
-				d.mu.Lock()
-				d.draining.Store(true)
-				d.mu.Unlock()
-			} else {
-				d.refuseNew()
-			}
-			pc, err := loopbackUDP()
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = pc.Close() })
-			dctx, dcancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer dcancel()
-			_, err = quic.Dial(dctx, pc, net.UDPAddrFromAddrPort(addr),
-				&tls.Config{ServerName: h3Authority, RootCAs: poolOf(ca), NextProtos: []string{"doq"}, MinVersion: tls.VersionTLS13},
-				&quic.Config{HandshakeIdleTimeout: 2 * time.Second})
-			t.Logf("%s: dial error %v", phase, err)
-			var te *quic.TransportError
-			if !errors.As(err, &te) || te.ErrorCode != quic.ConnectionRefused {
-				t.Errorf("%s: no CONNECTION_REFUSED", phase)
-			}
-		})
-	}
+func TestQUICDemux_RefusesANewConnectionOnceItStoppedAccepting(t *testing.T) {
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	p, err := New(WithCA(ca))
+	require.NoError(t, err)
+	p.MustAdd[QUIC](h3Authority, relayQUIC)
+	addr := startQUIC(t, p)
+	var d *quicDemux
+	require.Eventually(t, func() bool {
+		p.srv.mu.Lock()
+		defer p.srv.mu.Unlock()
+		for dm := range p.srv.demuxes {
+			d = dm
+		}
+		return d != nil
+	}, 5*time.Second, 10*time.Millisecond)
+	d.stopAccepting()
+	pc, err := loopbackUDP()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+	dctx, dcancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer dcancel()
+	_, err = quic.Dial(dctx, pc, net.UDPAddrFromAddrPort(addr),
+		&tls.Config{ServerName: h3Authority, RootCAs: poolOf(ca), NextProtos: []string{"doq"}, MinVersion: tls.VersionTLS13},
+		&quic.Config{HandshakeIdleTimeout: 2 * time.Second})
+	var te *quic.TransportError
+	require.ErrorAs(t, err, &te)
+	require.Equal(t, quic.ConnectionRefused, te.ErrorCode)
 }
 
 type legEndRecorder struct {
@@ -2099,42 +2087,4 @@ func TestUDPFlow_CloserEndsTheLegsByTheirCloseByWithItsDeadline(t *testing.T) {
 	late := &legEndRecorder{}
 	abort(noICMPConn{late})
 	require.True(t, late.aborted.Load(), "the failed end of a leg did not reach the exit under the filter")
-}
-
-type blockingLeg struct {
-	net.Conn
-	release chan struct{}
-}
-
-func (c *blockingLeg) closeBy(time.Time) error { <-c.release; return nil }
-func (c *blockingLeg) Close() error            { return nil }
-
-func TestUDPFlow_FlowTakenOffItsClientStaysRegisteredUntilItsCloserEnded(t *testing.T) {
-	pc, err := loopbackUDP()
-	require.NoError(t, err)
-	d, err := newQUICDemux(testProxy(t), pc)
-	require.NoError(t, err)
-	t.Cleanup(d.close)
-	leg := &blockingLeg{release: make(chan struct{})}
-	from := flowKey{addr: netip.MustParseAddrPort("127.0.0.1:5000")}
-	sess := &Session{}
-	u := &udpFlow{upstream: leg, sess: sess, id: udpKey{origin: netip.MustParseAddrPort("127.0.0.1:6000")}}
-	d.mu.Lock()
-	// As the eviction and the sweep do.
-	d.ending[u] = from
-	d.mu.Unlock()
-	ended := make(chan struct{})
-	go func() {
-		d.removeUDPFlow(from, u, causeIdle, time.Now().Add(time.Second))
-		close(ended)
-	}()
-	time.Sleep(50 * time.Millisecond)
-	own, _ := d.appendSessions(nil, nil)
-	require.Contains(t, own, sess, "the cut misses a flow whose closer runs")
-	require.True(t, d.serving(), "the drain misses a flow whose closer runs")
-	close(leg.release)
-	<-ended
-	own, _ = d.appendSessions(nil, nil)
-	require.NotContains(t, own, sess)
-	require.False(t, d.serving())
 }

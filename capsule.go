@@ -132,9 +132,6 @@ func newDatagramPipe(str h3DatagramStream, capsules bool) *datagramPipe {
 	}
 }
 
-// streamFailed reports whether the peer reset the stream or broke its framing, waiting for the
-// read of the stream to end, which the end of its connection makes prompt, until deadline. A read
-// still running at deadline gives the failed end, I4.
 func (p *datagramPipe) streamFailed(deadline time.Time) bool {
 	if !waitUntil(p.readDone, deadline) {
 		return true
@@ -374,7 +371,6 @@ func (p *datagramPipe) setWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// abort resets the stream in both directions with H3_MESSAGE_ERROR, RFC 9114 section 4.1.2.
 func (p *datagramPipe) abort() {
 	p.str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeMessageError))
 	p.str.CancelRead(quic.StreamErrorCode(http3.ErrCodeMessageError))
@@ -382,7 +378,6 @@ func (p *datagramPipe) abort() {
 
 func (p *datagramPipe) closeBy(time.Time) error { return p.close() }
 
-// fail resets the stream with H3_CONNECT_ERROR, unless close ended it first.
 func (p *datagramPipe) fail() {
 	p.closeOnce.Do(func() {
 		close(p.done)
@@ -391,8 +386,6 @@ func (p *datagramPipe) fail() {
 	})
 }
 
-// close ends the stream once with a FIN, and stops the peer's side without an error, RFC 9114
-// section 4.1.1. A later close does nothing.
 func (p *datagramPipe) close() error {
 	var err error
 	p.closeOnce.Do(func() {
@@ -551,10 +544,7 @@ func (p *capsulePipe) setWriteDeadline(t time.Time) error { return p.conn.SetWri
 
 func (p *capsulePipe) fail() { abort(p.conn) }
 
-// close ends the stream with its half-close first, so an HTTP/2 stream the proxy opened ends
-// with END_STREAM before the reset that stops its peer. A write still pending delays the
-// half-close for T at most.
-func (p *capsulePipe) close() error { return p.closeBy(time.Now().Add(alertWriteTimeout)) }
+func (p *capsulePipe) close() error { return p.closeBy(time.Now().Add(flushTimeout)) }
 
 func (p *capsulePipe) closeBy(deadline time.Time) error {
 	if p.socket {

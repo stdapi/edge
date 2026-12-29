@@ -54,8 +54,6 @@ func (p *Proxy) serveWebSocketUpgrade(c *routeCtx, w http.ResponseWriter, r *htt
 	}
 }
 
-// spliceWebSocket takes over both ends of an upgraded connection and runs the frame handler
-// between them.
 func (p *Proxy) spliceWebSocket(c *routeCtx, w http.ResponseWriter, r *http.Request, resp *http.Response, handler WebSocket) error {
 	raw, top := c.takeUpstreamConn()
 	backend, ok := resp.Body.(io.ReadWriteCloser)
@@ -72,60 +70,30 @@ func (p *Proxy) spliceWebSocket(c *routeCtx, w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		return fmt.Errorf("hijack for websocket upgrade: %w", err)
 	}
-	defer func() { _ = client.Close() }()
-	sessionFromRequest(r).handOver()
 
 	sctx, scancel := p.webSocketContext(r)
 	defer scancel()
-	// After the hijack http.Server neither closes nor waits for the connection, so tracking
-	// it here is what lets a shutdown and a route change reach it. A refusal means the proxy
-	// is stopping, and the 101 has not been written yet, so the client sees the upgrade fail.
 	pipe := &upgradedPipe{client: client, backend: backend, raw: raw, accepted: make(chan struct{})}
 	sess := p.pipeSession(c, r, KindWebSocket, c.entry, pipe, sctx, scancel)
-	// The handler owns the request it is handed, so the copy is what a later decision reads.
 	sess.upgrade = r.Clone(r.Context())
+	defer p.srv.finish(sess, pipe)
+	sess.handlers.enter()
+	defer sess.leave()
 
-	if !p.srv.takeFront(client, pipe) {
-		// The cut started, which gives both connections their failed end.
-		abort(client)
-		if raw != nil {
-			abort(raw)
-		}
-		return nil
+	aerr := p.srv.admitSession(sess, nil)
+	sessionFromRequest(r).handOver()
+	if aerr != nil {
+		return p.refuseUpgrade(r, sess, client, raw, brw, aerr)
 	}
-	defer p.srv.untrack(pipe)
 
-	// The 101 has not reached the client yet, so a connection the entries would now decide
-	// differently is refused with an ordinary status.
-	if aerr := p.srv.admitSession(sess, nil); aerr != nil {
-		if raw != nil {
-			abort(raw)
-		}
-		if errors.Is(aerr, errSessionEnded) {
-			abort(client)
-			return aerr
-		}
-		p.logf(r.Context(), slog.LevelDebug, "upgrade refused, the entries changed while it was admitted", sess, nil)
-		werr := writeRawStatus(brw, http.StatusForbidden)
-		closeNormally(client)
-		return werr
-	}
-	defer p.srv.untrackSession(sess)
-	p.srv.requests.release(c.rq)
-
-	// Response.Write copies the body after the headers, and here the body is the connection
-	// itself. Leaving it in place would block forever draining a stream that only ends when
-	// the peers are done talking.
 	resp.Body = nil
 	err = resp.Write(brw)
 	if err == nil {
 		err = brw.Flush()
 	}
 	if err != nil {
-		// The client did not get the 101, a failed end of its leg, which the origin that sent it
-		// gets too, I1.
 		close(pipe.accepted)
-		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		return fmt.Errorf("write upgrade response: %w", err)
 	}
 
@@ -149,7 +117,6 @@ func (p *Proxy) spliceWebSocket(c *routeCtx, w http.ResponseWriter, r *http.Requ
 	pipe.ws.Store(wc)
 	close(pipe.accepted)
 	if sess.end.first() != causeNone {
-		// A closer that ran during the 101 ends the session with its Close frames, I1.
 		<-sess.end.done
 		return nil
 	}
@@ -159,13 +126,24 @@ func (p *Proxy) spliceWebSocket(c *routeCtx, w http.ResponseWriter, r *http.Requ
 	if herr != nil {
 		cs = causeHandlerErr
 	}
-	_ = sess.endBy(cs, time.Now().Add(alertWriteTimeout))
+	_ = sess.endBy(cs, time.Now().Add(flushTimeout))
 	return herr
 }
 
-// webSocketContext returns the context of a WebSocket session, with the values of the
-// connection's context and an end of its own. Edge closes the client connection while the
-// closing handshake goes on toward the origin.
+func (p *Proxy) refuseUpgrade(r *http.Request, sess *Session, client, raw net.Conn, brw *bufio.ReadWriter, err error) error {
+	if raw != nil {
+		abort(raw)
+	}
+	if errors.Is(err, errSessionEnded) {
+		abort(client)
+		return err
+	}
+	p.logf(r.Context(), slog.LevelDebug, "upgrade refused, the entries changed while it was admitted", sess, nil)
+	err = writeRawStatus(brw, http.StatusForbidden)
+	closeNormally(client)
+	return err
+}
+
 func (p *Proxy) webSocketContext(r *http.Request) (context.Context, context.CancelFunc) {
 	base := r.Context()
 	if s := sessionFromRequest(r); s != nil {
@@ -174,15 +152,11 @@ func (p *Proxy) webSocketContext(r *http.Request) (context.Context, context.Canc
 	return context.WithCancel(context.WithoutCancel(base))
 }
 
-// serveUpgradedStream serves what an upgrade left behind as the byte stream it now is. HTTP
-// ends at the 101, so the bytes past it are served by the stream entry admitting the
-// authority, or refused when there is none.
 func (p *Proxy) serveUpgradedStream(c *routeCtx, w http.ResponseWriter, r *http.Request, resp *http.Response, sess *Session) error {
 	target := Target{Scheme: c.scheme, Host: c.host, Port: c.port}
 	raw, top := c.takeUpstreamConn()
 	e, params := p.admitWith(target, KindTCP)
 	if e == nil {
-		// The origin switched protocols for a stream the proxy refuses, and gets its failed end.
 		if raw != nil {
 			abort(raw)
 		}
@@ -212,8 +186,6 @@ func (p *Proxy) serveUpgradedStream(c *routeCtx, w http.ResponseWriter, r *http.
 	if err != nil {
 		return fmt.Errorf("hijack for protocol upgrade: %w", err)
 	}
-	defer func() { _ = client.Close() }()
-	sessionFromRequest(r).handOver()
 
 	ctx, cancel := p.hijackedContext(r)
 	defer cancel()
@@ -231,50 +203,28 @@ func (p *Proxy) serveUpgradedStream(c *routeCtx, w http.ResponseWriter, r *http.
 		identity: c.identity,
 	}
 	if target.Scheme == "https" {
-		// On a TLS front listener the session's state is the front's own, not a handshake
-		// with this origin.
 		sc.tlsState = upSess.TLS()
 	}
-	// The far side is the connection the 101 left behind. Marking the dial done makes Relay
-	// use it instead of opening another.
 	sc.up.Conn = pipeConn{ReadWriteCloser: backend, raw: raw, top: top}
 	sc.dialOnce.Do(func() {})
 	upSess.closer = (*tcpCloser)(sc)
 
-	if !p.srv.takeFront(client, pipe) {
-		// The cut started, which gives both connections their failed end.
-		abort(client)
-		if raw != nil {
-			abort(raw)
-		}
-		return nil
-	}
-	defer p.srv.untrack(pipe)
+	defer p.srv.finish(upSess, pipe)
+	upSess.handlers.enter()
+	defer upSess.leave()
 
-	if aerr := p.srv.admitSession(upSess, nil); aerr != nil {
-		if raw != nil {
-			abort(raw)
-		}
-		if errors.Is(aerr, errSessionEnded) {
-			abort(client)
-			return aerr
-		}
-		p.logf(r.Context(), slog.LevelDebug, "upgrade refused, the entries changed while it was admitted", upSess, nil)
-		werr := writeRawStatus(brw, http.StatusForbidden)
-		closeNormally(client)
-		return werr
+	aerr := p.srv.admitSession(upSess, nil)
+	sessionFromRequest(r).handOver()
+	if aerr != nil {
+		return p.refuseUpgrade(r, upSess, client, raw, brw, aerr)
 	}
-	defer p.srv.untrackSession(upSess)
-	p.srv.requests.release(c.rq)
 
 	resp.Body = nil
 	if err = resp.Write(brw); err == nil {
 		err = brw.Flush()
 	}
 	if err != nil {
-		// The client did not get the 101, a failed end of its leg, which the origin that sent it
-		// gets too, I1.
-		_ = upSess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		_ = upSess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		return fmt.Errorf("write upgrade response: %w", err)
 	}
 
@@ -347,54 +297,43 @@ func (pipeConn) SetWriteDeadline(time.Time) error { return nil }
 
 var _ net.Conn = pipeConn{}
 
-// upgradedPipe is what an upgrade leaves behind, the client socket joined to the upstream one.
-// Closing it ends both directions.
 type upgradedPipe struct {
-	client  net.Conn
-	backend io.Closer
-	// raw is the socket under backend, nil when the transport handed over none.
-	raw net.Conn
-	// accepted is closed once the 101 of a WebSocket session was written or failed, ws set
-	// when it was written. It is nil on a pipe served by a TCP entry.
+	client   net.Conn
+	backend  io.Closer
+	raw      net.Conn
 	accepted chan struct{}
-	// ws is the WebSocket served on the pipe once its handler runs.
-	ws atomic.Pointer[WebSocketCtx]
+	ws       atomic.Pointer[WebSocketCtx]
 }
 
-func (u *upgradedPipe) Close() error { return u.endBy(causeCut, time.Now().Add(alertWriteTimeout)) }
+func (u *upgradedPipe) Close() error {
+	return errors.Join(u.client.Close(), u.backend.Close())
+}
 
 func (u *upgradedPipe) endBy(c cause, deadline time.Time) error {
-	failed := formOf(framed, c, false) == formFailed
+	failed := formOf(framed, c) == formFailed
 	if u.accepted != nil && !failed {
-		// A framed session gets its acceptance first, the 101 in progress.
 		waitUntil(u.accepted, deadline)
 	}
 	if ws := u.ws.Load(); ws != nil {
 		if failed {
 			ws.abortHops(deadline)
-			return nil
+		} else {
+			ws.endBy(c.immediate(), deadline)
 		}
-		ws.endBy(c == causeClosed || c == causeCut, deadline)
 		return nil
 	}
-	if failed || c == causeCut || c == causeClosed || u.accepted != nil {
-		// No handler runs, so the pipe ends as a byte stream, each leg with its failed end.
-		var wg sync.WaitGroup
-		wg.Go(func() { abortBy(u.client, deadline) })
-		switch b := u.backend.(type) {
-		case net.Conn:
-			abortBy(b, deadline)
-		default:
-			if u.raw != nil {
-				abortBy(u.raw, deadline)
-			}
-		}
-		wg.Wait()
-		return u.backend.Close()
+	backend, ok := u.backend.(net.Conn)
+	if !ok {
+		backend = u.raw
 	}
-	cerr := u.client.Close()
-	berr := u.backend.Close()
-	return errors.Join(cerr, berr)
+	var aborting sync.WaitGroup
+	for _, conn := range []net.Conn{u.client, backend} {
+		if conn != nil {
+			aborting.Go(func() { abortBy(conn, deadline) })
+		}
+	}
+	aborting.Wait()
+	return u.backend.Close()
 }
 
 // pipeSession describes the connection an upgrade leaves behind, served by e, living under ctx.
@@ -409,8 +348,6 @@ func (p *Proxy) pipeSession(c *routeCtx, r *http.Request, kind Kind, e *entry, p
 	sess := newSession(p, ctx, nil, target, kind, protoOfRequest(r))
 	sess.cancel = cancel
 	sess.closer = pipe
-	// The socket rides what the connection that sent the upgrade rides, docs/lifecycle.md
-	// Handover.
 	if from := sessionFromRequest(r); from != nil {
 		sess.carrier = from.carrier
 	}

@@ -32,7 +32,8 @@ var (
 	ErrInvalidMatcher = errors.New("invalid matcher")
 	// ErrNoCertificateAuthority is returned when interception is configured without a CA.
 	ErrNoCertificateAuthority = errors.New("no certificate authority")
-	// ErrProxyClosed is returned by the serving methods after Shutdown or Close.
+	// ErrProxyClosed is returned by the serving methods after Shutdown or Close, and by a
+	// Shutdown that Close interrupted.
 	ErrProxyClosed = errors.New("proxy closed")
 	// ErrConnectionRejected is returned when the proxy refuses a connection.
 	ErrConnectionRejected = errors.New("connection rejected")

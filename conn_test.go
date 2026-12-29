@@ -174,8 +174,8 @@ func TestTLSConn_CloseNotifyIsBounded(t *testing.T) {
 			err := tc.close(server, client)
 			elapsed := time.Since(start)
 			assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
-			assert.GreaterOrEqual(t, elapsed, alertWriteTimeout/2, "the close_notify was not attempted")
-			assert.Less(t, elapsed, 2*alertWriteTimeout)
+			assert.GreaterOrEqual(t, elapsed, flushTimeout/2, "the close_notify was not attempted")
+			assert.Less(t, elapsed, 2*flushTimeout)
 		})
 	}
 }
@@ -418,7 +418,7 @@ func TestH2Stream_WriteBlockedPastItsDeadlineReturns(t *testing.T) {
 	select {
 	case err := <-written:
 		assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
-		assert.GreaterOrEqual(t, time.Since(start), d, "the write was cut before its deadline")
+		assert.GreaterOrEqual(t, time.Since(start), d, "the write ended before its deadline")
 	case <-time.After(2 * time.Second):
 		t.Fatal("the write stayed blocked past its deadline")
 	}
@@ -437,7 +437,7 @@ func TestTLSConn_NoCloseNotifyAfterAFailedWrite(t *testing.T) {
 	}()
 	start := time.Now()
 	_ = server.Close()
-	assert.Less(t, time.Since(start), alertWriteTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2)
 	assert.Empty(t, <-raw, "a close_notify followed a failed write")
 }
 
@@ -474,10 +474,10 @@ func TestTLSConn_CloseBoundsAnAlertOfTheReader(t *testing.T) {
 	}()
 	select {
 	case <-closed:
-	case <-time.After(5 * alertWriteTimeout):
+	case <-time.After(5 * flushTimeout):
 		t.Fatal("Close blocked behind the alert of the reader")
 	}
-	assert.Less(t, time.Since(start), 2*alertWriteTimeout)
+	assert.Less(t, time.Since(start), 2*flushTimeout)
 	assert.Error(t, <-read)
 }
 
@@ -490,8 +490,8 @@ func TestTLSConn_SetDeadlineKeepsTheBound(t *testing.T) {
 		closed <- time.Since(start)
 	}()
 	time.Sleep(200 * time.Millisecond)
-	_ = server.SetDeadline(time.Now().Add(4 * alertWriteTimeout))
-	assert.Less(t, <-closed, 2*alertWriteTimeout)
+	_ = server.SetDeadline(time.Now().Add(4 * flushTimeout))
+	assert.Less(t, <-closed, 2*flushTimeout)
 }
 
 func TestTLSConn_LaterCloseKeepsTheBound(t *testing.T) {
@@ -506,7 +506,7 @@ func TestTLSConn_LaterCloseKeepsTheBound(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		assert.ErrorIs(t, server.Close(), net.ErrClosed)
 	}
-	assert.Less(t, <-closed, alertWriteTimeout*3/2)
+	assert.Less(t, <-closed, flushTimeout*3/2)
 }
 
 func TestTLSConn_LaterCloseReturnsAfterTheFirst(t *testing.T) {
@@ -517,7 +517,7 @@ func TestTLSConn_LaterCloseReturnsAfterTheFirst(t *testing.T) {
 	require.NoError(t, err)
 	start := time.Now()
 	assert.ErrorIs(t, server.Close(), net.ErrClosed)
-	assert.Greater(t, time.Since(start), alertWriteTimeout/2)
+	assert.Greater(t, time.Since(start), flushTimeout/2)
 }
 
 func TestTLSConn_CloseAfterARecordCutShortResetsTheSocket(t *testing.T) {
@@ -635,7 +635,7 @@ func TestBoundedTLSConn_CloseIsBounded(t *testing.T) {
 			}
 			start := time.Now()
 			require.NoError(t, server.Close())
-			assert.Less(t, time.Since(start), 3*alertWriteTimeout/2)
+			assert.Less(t, time.Since(start), 3*flushTimeout/2)
 			if failed {
 				assert.Equal(t, "RST", peerEnd(b, 3*time.Second))
 			}
@@ -656,7 +656,7 @@ func TestConn_AbortAfterFlushWaitsThroughTheFrontWrappers(t *testing.T) {
 			writeUntilFull(b)
 			start := time.Now()
 			abortAfterFlush(wrap(b))
-			assert.GreaterOrEqual(t, time.Since(start), alertWriteTimeout*9/10)
+			assert.GreaterOrEqual(t, time.Since(start), flushTimeout*9/10)
 		})
 	}
 }
@@ -685,7 +685,7 @@ func TestConn_SocketOfReachesThroughEveryWrapper(t *testing.T) {
 		"throttled":   func(c net.Conn) net.Conn { return Throttled(c, 0) },
 		"own":         func(c net.Conn) net.Conn { return &ownConn{Conn: c} },
 		"gated":       func(c net.Conn) net.Conn { return &gatedConn{Conn: c} },
-		"normalEnd":   func(c net.Conn) net.Conn { return normalEnd{Conn: c} },
+		"httpCloser":  func(c net.Conn) net.Conn { return httpCloser{Conn: c} },
 		"scheme":      func(c net.Conn) net.Conn { return &schemeConn{Conn: c} },
 		"pipe":        func(c net.Conn) net.Conn { return pipeConn{raw: c} },
 		"tls":         func(c net.Conn) net.Conn { return &tlsConn{socket: tlsSocket{Conn: c}} },
@@ -713,7 +713,7 @@ func TestConn_AbortAfterFlushWaitsForTheQueueThroughAWrapper(t *testing.T) {
 			writeUntilFull(b)
 			start := time.Now()
 			abortAfterFlush(wrap(b))
-			assert.GreaterOrEqual(t, time.Since(start), alertWriteTimeout*9/10, "the queue was dropped while it held bytes")
+			assert.GreaterOrEqual(t, time.Since(start), flushTimeout*9/10, "the queue was dropped while it held bytes")
 		})
 	}
 }
@@ -955,11 +955,11 @@ func TestBoundedTLSConn_WriteAfterItsOwnHalfCloseIsNoEndOfItsPeer(t *testing.T) 
 	require.Equal(t, causeReturned, server.causeOfEnd())
 }
 
-func TestSessionCancel_KernelTimeoutIsTheFailedEndOfThePeer(t *testing.T) {
+func TestConnEnd_KernelTimeoutIsTheFailedEndOfThePeer(t *testing.T) {
 	for _, op := range []string{"read", "write"} {
 		t.Run(op, func(t *testing.T) {
 			err := &net.OpError{Op: op, Net: "tcp", Err: os.NewSyscallError(op, syscall.ETIMEDOUT)}
-			var s sessionCancel
+			var s connEnd
 			if op == "read" {
 				s.noteRead(err)
 			} else {

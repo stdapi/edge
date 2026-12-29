@@ -43,18 +43,10 @@ const (
 )
 
 const (
-	// alertWriteTimeout bounds the write of an alert, so a peer that stopped reading cannot
-	// keep a connection open.
-	alertWriteTimeout = time.Second
-	// alertDrainTimeout and alertDrainLimit bound what is read and discarded after an alert. A
-	// close with bytes left unread sends a reset, which can destroy the alert before the client
-	// reads it.
-	alertDrainTimeout = 500 * time.Millisecond
-	alertDrainLimit   = 64 << 10
+	alertLingerTimeout = 500 * time.Millisecond
+	alertLingerLimit   = 64 << 10
 )
 
-// refuseHello refuses the session of conn with alert, a cause of the session that its closer
-// ends, I1, the alert and the read after it written once the cause is stored.
 func refuseHello(sess *Session, conn net.Conn, alert byte, err error) error {
 	answer := func() {
 		if writeAlert(conn, alert) == nil {
@@ -65,25 +57,23 @@ func refuseHello(sess *Session, conn net.Conn, alert byte, err error) error {
 		answer()
 		return err
 	}
-	_ = sess.endAfter(causeRefused, time.Now().Add(alertDrainTimeout), answer)
+	_ = sess.endAfter(causeRefused, time.Now().Add(alertLingerTimeout), answer)
 	return err
 }
 
 // writeAlert sends a fatal alert on conn. No version is negotiated before the ServerHello, and
 // RFC 9846 section 5.1 sets 0x0303 on every record but an initial ClientHello.
 func writeAlert(conn net.Conn, alert byte) error {
-	_ = conn.SetWriteDeadline(time.Now().Add(alertWriteTimeout))
+	_ = conn.SetWriteDeadline(time.Now().Add(flushTimeout))
 	_, err := conn.Write([]byte{tlsAlertRecord, 0x03, 0x03, 0x00, 0x02, alertLevelFatal, alert})
 	_ = conn.SetWriteDeadline(time.Time{})
 	return err
 }
 
-// lingerClose closes the write direction of conn after an alert and drains what the client
-// still sends, so the close that follows leaves nothing unread.
 func lingerClose(conn net.Conn) {
 	_ = closeWrite(conn)
-	_ = conn.SetReadDeadline(time.Now().Add(alertDrainTimeout))
-	_, _ = io.CopyN(io.Discard, conn, alertDrainLimit)
+	_ = conn.SetReadDeadline(time.Now().Add(alertLingerTimeout))
+	_, _ = io.CopyN(io.Discard, conn, alertLingerLimit)
 	_ = conn.SetReadDeadline(time.Time{})
 }
 
@@ -100,12 +90,12 @@ func (p *Proxy) terminate(ctx context.Context, conn *peekConn, sess *Session) er
 		return p.serveSilent(ctx, conn, sess)
 	}
 	if err != nil {
-		// A peer end before the first byte, a session that runs no handler, I1.
+		// A peer end before the first byte, a session that runs no handler.
 		if errors.Is(err, io.EOF) {
-			_ = sess.endBy(causePeer, time.Now().Add(alertWriteTimeout))
+			_ = sess.endBy(causePeer, time.Now().Add(flushTimeout))
 			return nil
 		}
-		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		return err
 	}
 
@@ -133,12 +123,12 @@ func (p *Proxy) terminate(ctx context.Context, conn *peekConn, sess *Session) er
 		var local *net.OpError
 		switch {
 		case isTimeout(err):
-			_ = sess.endBy(causeTimeout, time.Now().Add(alertWriteTimeout))
+			_ = sess.endBy(causeTimeout, time.Now().Add(flushTimeout))
 		case errors.As(err, &local) && local.Op == "local error":
 			// crypto/tls sent the alert of the handshake error, a refusal.
-			_ = sess.endAfter(causeRefused, time.Now().Add(alertDrainTimeout), func() { lingerClose(conn) })
+			_ = sess.endAfter(causeRefused, time.Now().Add(alertLingerTimeout), func() { lingerClose(conn) })
 		default:
-			_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+			_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		}
 		return fmt.Errorf("tls handshake with client for %s: %w", sess.target.Authority(), err)
 	}
@@ -165,25 +155,20 @@ func (p *Proxy) terminate(ctx context.Context, conn *peekConn, sess *Session) er
 	return served
 }
 
-// sniffFailed gives sess its failed end when the peer failed its leg during the sniff of conn, a
-// session that runs no handler, I1, and returns the error of that failure.
 func sniffFailed(sess *Session, conn *peekConn) error {
 	err := conn.peerFailure()
 	if err != nil {
-		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 	}
 	return err
 }
 
-// closeRefused ends a session refused after its handshake: the failed end when the cut or its
-// carrier ended it, and otherwise close_notify then the normal end of TCP within
-// alertDrainTimeout, RFC 8446 section 6.1, docs/lifecycle.md Refusals.
 func closeRefused(sess *Session, tc *tlsConn, err error) {
 	switch {
 	case errors.Is(err, errSessionEnded):
 		tc.Abort()
 	case errors.Is(err, ErrConnectionRejected):
-		deadline := time.Now().Add(alertDrainTimeout)
+		deadline := time.Now().Add(alertLingerTimeout)
 		_ = sess.endAfter(causeRefused, deadline, func() { closeNormallyBy(tc, deadline) })
 	}
 }
@@ -199,12 +184,12 @@ func (p *Proxy) placeTLS(ctx context.Context, conn *peekConn, sess *Session) err
 	case alert != 0:
 		return refuseHello(sess, conn, alert, err)
 	case isTimeout(err):
-		// The read header timeout is a failed cause, I2.
-		_ = sess.endBy(causeTimeout, time.Now().Add(alertWriteTimeout))
+		// The read header timeout is a failed cause.
+		_ = sess.endBy(causeTimeout, time.Now().Add(flushTimeout))
 		return err
 	default:
 		// The peer failed its leg inside the ClientHello, no refusal to answer.
-		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		return err
 	}
 
@@ -313,7 +298,7 @@ func (p *Proxy) serveSilent(ctx context.Context, conn *peekConn, sess *Session) 
 	err := p.serveCandidates(ctx, conn, sess, sess.servableAs, nil)
 	if errors.Is(err, ErrConnectionRejected) {
 		// A byte stream refused with no answer gets its failed end.
-		_ = sess.endBy(causeRejected, time.Now().Add(alertWriteTimeout))
+		_ = sess.endBy(causeRejected, time.Now().Add(flushTimeout))
 	}
 	return err
 }
@@ -329,19 +314,19 @@ func (p *Proxy) servePlain(ctx context.Context, conn *peekConn, sess *Session) e
 	if !slices.Contains(candidates, KindHTTP) {
 		err := p.serveCandidates(ctx, conn, sess, candidates, nil)
 		if errors.Is(err, ErrConnectionRejected) {
-			_ = sess.endBy(causeRejected, time.Now().Add(alertWriteTimeout))
+			_ = sess.endBy(causeRejected, time.Now().Add(flushTimeout))
 		}
 		return err
 	}
 	placed, err := p.placePlain(ctx, conn, sess)
 	if placed == plainFailed {
 		// The peer failed its leg inside the first request header, no answer to write.
-		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		return err
 	}
 	if placed == plainTimedOut {
-		// An answer, so the connection gets its normal end, docs/lifecycle.md Refusals.
-		_ = sess.endAfter(causeRefused, time.Now().Add(alertWriteTimeout), func() {
+		// An answer, so the connection gets its normal end.
+		_ = sess.endAfter(causeRefused, time.Now().Add(flushTimeout), func() {
 			err = writeRawStatus(conn, http.StatusRequestTimeout)
 		})
 		return err
@@ -350,8 +335,8 @@ func (p *Proxy) servePlain(ctx context.Context, conn *peekConn, sess *Session) e
 		err := p.serveCandidates(ctx, conn, sess, candidates, nil)
 		if errors.Is(err, ErrConnectionRejected) {
 			// The entries changed while the session was admitted, a refusal of its first
-			// request, docs/lifecycle.md Refusals.
-			_ = sess.endAfter(causeRefused, time.Now().Add(alertWriteTimeout), func() {
+			// request.
+			_ = sess.endAfter(causeRefused, time.Now().Add(flushTimeout), func() {
 				_ = writeRawStatus(conn, http.StatusForbidden)
 			})
 		}
@@ -442,8 +427,6 @@ func (p *Proxy) serveHTTPConnection(conn net.Conn, sess *Session, state *tls.Con
 	return p.serveTerminatedHTTP(conn, sess, state)
 }
 
-// serveTerminatedStream runs the [TCP] handler admitting this authority. The stream is in the
-// clear here, whatever it was wrapped in on the wire.
 func (p *Proxy) serveTerminatedStream(ctx context.Context, conn net.Conn, sess *Session,
 	state *tls.ConnectionState, e *entry, params []Param,
 ) error {
@@ -465,10 +448,13 @@ func (p *Proxy) serveTerminatedStream(ctx context.Context, conn net.Conn, sess *
 		identity: sess.identity,
 		tlsState: state,
 	}
+	if !sess.handlers.enter() {
+		return errSessionEnded
+	}
+	defer sess.leave()
 	if err := p.srv.admitSession(sess, (*tcpCloser)(c)); err != nil {
 		return err
 	}
-	defer p.srv.untrackSession(sess)
 
 	handler, _ := e.serve.(TCP)
 	if handler == nil {
@@ -526,9 +512,6 @@ func (p *Proxy) serverTLSConfig(sess *Session, decided bool) *tls.Config {
 	}
 }
 
-// serveTerminatedHTTP serves a terminated connection on term, whose one HTTP/2 server ties it
-// to the graceful shutdown. ALPN selects the protocol over TLS, the connection preface over
-// plaintext.
 func (p *Proxy) serveTerminatedHTTP(conn net.Conn, sess *Session, state *tls.ConnectionState) error {
 	if sess.remoteAddr == nil {
 		sess.remoteAddr = conn.RemoteAddr()
@@ -537,43 +520,20 @@ func (p *Proxy) serveTerminatedHTTP(conn net.Conn, sess *Session, state *tls.Con
 		sess.localAddr = conn.LocalAddr()
 	}
 
-	// Every terminated connection settles here, however it arrived, so this is the single
-	// point where its session is admitted with a target a reader can rely on.
 	sess.httpConn = conn
-	if err := p.srv.admitSession(sess, normalEnd{conn}); err != nil {
+	if err := p.srv.admitSession(sess, httpCloser{conn}); err != nil {
 		return err
 	}
-	defer p.srv.untrackSession(sess)
 
 	ln := newSingleConnListener(conn, sess, state)
 	served := servedOf(ln.conn)
-	srv := p.srv.term
-	if p.terminatedHTTP2(conn, state) {
-		srv = p.srv.term2
-	} else {
-		key := ln.conn
-		begun := func() { p.srv.notFresh(key) }
-		servedOf(key).begun.Store(&begun)
-		p.srv.addFresh(key)
-		defer p.srv.notFresh(key)
-	}
-	err := srv.Serve(ln)
-	if srv == p.srv.term2 && errors.Is(err, http.ErrServerClosed) && !ln.isTaken() {
-		// The drain shut its server down before the connection reached it.
-		late := p.srv.newTerm(p.srv.term2.Protocols)
-		shutdownOnceServing(late)
-		err = late.Serve(ln)
-	}
+	err := p.srv.terminated.Serve(ln)
 	ln.wait()
-	if sess.end.first() == causeNone {
-		// The session ends with its connection, which gives it its cause, I1.
-		_ = sess.endBy(served.causeOfEnd(), time.Now().Add(alertWriteTimeout))
-	}
+	_ = sess.endBy(served.causeOfEnd(), time.Now().Add(flushTimeout))
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
 	if err == nil {
-		// net/http reports no error of the connection it served.
 		switch sess.end.first() {
 		case causePeerFailed:
 			if f := served.failure.Load(); f != nil {
@@ -590,44 +550,21 @@ func (p *Proxy) serveTerminatedHTTP(conn net.Conn, sess *Session, state *tls.Con
 // arrive within the read header timeout.
 var errReadHeaderTimeout = fmt.Errorf("edge: read header timeout: %w", os.ErrDeadlineExceeded)
 
-// terminatedHTTP2 reports whether a terminated connection uses HTTP/2, from the ALPN of its
-// handshake or the preface of a plaintext one, read within the read header timeout.
-func (p *Proxy) terminatedHTTP2(conn net.Conn, state *tls.ConnectionState) bool {
-	if state != nil {
-		return state.NegotiatedProtocol == "h2"
-	}
-	pc, ok := conn.(*peekConn)
-	if !ok {
-		return false
-	}
-	if d := p.cfg.server.readHeaderTimeout; d > 0 {
-		_ = pc.SetReadDeadline(time.Now().Add(d))
-		defer func() { _ = pc.SetReadDeadline(time.Time{}) }()
-	}
-	// Byte by byte past what is buffered, so a short HTTP/1.1 request is told apart without
-	// waiting for more.
-	n := max(pc.Buffered(), 1)
-	for {
-		b, err := pc.Peek(min(n, len(h2Preface)))
-		switch {
-		case string(b) != h2Preface[:len(b)]:
-			return false
-		case len(b) == len(h2Preface):
-			return true
-		case err != nil:
-			return false
-		}
-		n = len(b) + 1
-	}
-}
-
 // serveTerminatedRequest routes one request read off a terminated connection.
 func (p *Proxy) serveTerminatedRequest(w http.ResponseWriter, r *http.Request) {
-	rq := p.srv.requests.begin(w, r)
-	if rq == nil {
-		rejectRequest(w, r)
+	sess := sessionFromRequest(r)
+	if sess == nil {
+		sess = newSession(p, r.Context(), nil, Target{}, KindHTTP, protoOfRequest(r))
 	}
-	defer p.srv.requests.end(rq, w, r)
+	// A plaintext connection is announced as HTTP/1.1 before http.Server has had a chance to
+	// read a connection preface. The request knows what was negotiated.
+	sess.setProtocol(protoOfRequest(r))
+	if !sess.enterRequest() {
+		panic(http.ErrAbortHandler)
+	}
+	defer sess.leave()
+	rq := newRequest(w)
+	defer rq.release()
 
 	if r.Method == "PRI" && r.ProtoMajor == 2 && r.RequestURI == "*" {
 		// The preface's request line read as HTTP/1.1, over TLS where ALPN did not select h2, RFC
@@ -637,20 +574,9 @@ func (p *Proxy) serveTerminatedRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess := sessionFromRequest(r)
-	if sess == nil {
-		sess = newSession(p, r.Context(), nil, Target{}, KindHTTP, protoOfRequest(r))
-	}
-	// A plaintext connection is announced as HTTP/1.1 before http.Server has had a chance to
-	// read a connection preface. The request knows what was negotiated.
-	sess.setProtocol(protoOfRequest(r))
-
 	if sess.refused {
 		w.Header().Set("Connection", "close")
 		p.writeStatus(w, r, http.StatusForbidden, "no entry admits this authority")
-		return
-	}
-	if p.refuseNewSession(w, r) {
 		return
 	}
 

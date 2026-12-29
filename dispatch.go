@@ -293,23 +293,12 @@ func writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) 
 // errBodyCut is returned by writeResponse when the body it relays failed before its end.
 var errBodyCut = errors.New("response body cut short")
 
-// abortIfCut resets the response when err is errBodyCut. A return would end it cleanly and the
-// client would read a complete body.
 func abortIfCut(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, errBodyCut) {
 		abortWith(w, r, http3.ErrCodeRequestCanceled)
 	}
 }
 
-// rejectRequest gives a request no handler processed its failed end.
-func rejectRequest(w http.ResponseWriter, r *http.Request) {
-	abortWith(w, r, http3.ErrCodeRequestRejected)
-}
-
-// abortWith gives the response to r its failed end: a reset stream, or the failed end of its
-// connection for a response delimited by the close. On HTTP/3 the reset has code until a body
-// byte went through w, and H3_INTERNAL_ERROR after, since quic-go hands over no stream past
-// that byte, docs/lifecycle.md Limits.
 func abortWith(w http.ResponseWriter, r *http.Request, code http3.ErrCode) {
 	if !r.ProtoAtLeast(1, 1) {
 		if sess := sessionFromRequest(r); sess != nil && sess.httpConn != nil {
@@ -317,8 +306,6 @@ func abortWith(w http.ResponseWriter, r *http.Request, code http3.ErrCode) {
 		}
 	}
 	if hs, ok := w.(http3.HTTPStreamer); ok {
-		// RFC 9114 4.1.1 resets an abandoned response with H3_REQUEST_CANCELLED, where quic-go
-		// resets an aborted handler with H3_INTERNAL_ERROR.
 		if str := unwrittenStream(hs); str != nil {
 			str.CancelWrite(quic.StreamErrorCode(code))
 			str.CancelRead(quic.StreamErrorCode(code))

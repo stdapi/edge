@@ -81,7 +81,7 @@ func (p *Proxy) ServeSOCKS5(ln net.Listener) error {
 func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 	defer func() {
 		_ = conn.Close()
-		p.srv.untrack(conn)
+		untrack(p.srv, p.srv.conns, conn)
 	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -92,11 +92,11 @@ func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 	}
 	// The proxy records a socket it opens before it writes on it, so a request loop is told
 	// apart once the first bytes arrived, and refused with the failed end before they are
-	// parsed, docs/lifecycle.md Refusals.
+	// parsed.
 	first := newPeekConn(conn, nil, 1)
 	if _, err := first.Peek(1); err != nil {
 		if isTimeout(err) {
-			// The read header timeout refuses the negotiation, docs/lifecycle.md Timers.
+			// The read header timeout refuses the negotiation.
 			lingerRefused(conn, socks5.WriteMethod(conn, socks5.MethodNoAcceptable))
 		}
 		return err
@@ -120,17 +120,6 @@ func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	if p.srv.closing.Load() {
-		// A request read after the start of a drain opens no session, and one read during a
-		// cut gets the failed end.
-		if p.srv.cutting() {
-			abort(conn)
-		} else {
-			refuseSOCKS5(conn, socks5.GeneralFailure, bound)
-		}
-		return ErrProxyClosed
-	}
-
 	switch cmd {
 	case socks5.CmdConnect:
 	case socks5.CmdAssociate:
@@ -154,17 +143,17 @@ func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 	sess.identity = identity
 	sess.setDestination(target)
 	peeked := newPeekConn(conn, nil, clientHelloPeekSize)
-	if !p.srv.registerSession(sess, (*pendingSocket)(peeked)) {
+	if !p.srv.registerConn(sess, conn, (*pendingSocket)(peeked)) {
 		abort(conn)
 		return ErrProxyClosed
 	}
-	defer p.srv.untrackEnded(sess)
+	defer p.srv.finish(sess, conn)
 
 	// The client sends its ClientHello only once it has the reply, so the reply comes before
 	// termination, as the 200 of a CONNECT does.
 	if err := socks5.WriteReply(conn, socks5.Succeeded, bound); err != nil {
-		// The client did not get its acceptance, a failed end of its leg, I1.
-		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		// The client did not get its acceptance, a failed end of its leg.
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		return err
 	}
 	if err := p.terminate(ctx, peeked, sess); err != nil {
@@ -173,14 +162,10 @@ func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 	return nil
 }
 
-// refuseSOCKS5 answers a request with the failure rep.
 func refuseSOCKS5(conn net.Conn, rep socks5.Reply, bound socks5.Addr) {
 	lingerRefused(conn, socks5.WriteReply(conn, rep, bound))
 }
 
-// lingerRefused ends a connection after the write of a refusal returned werr, with the normal
-// end of TCP, the client given socks5RefuseLinger to close first. A close with unread data
-// sends a reset, which can destroy the refusal before the client reads it.
 func lingerRefused(conn net.Conn, werr error) {
 	if werr != nil {
 		return
@@ -247,18 +232,9 @@ func targetFromSOCKS5(addr socks5.Addr) (Target, error) {
 	return targetFromWire(host, strconv.Itoa(int(addr.Port)))
 }
 
-// serveSOCKS5Associate feeds the relay of one association to the demultiplexer as a tunnel
-// that declares no destination.
 func (p *Proxy) serveSOCKS5Associate(ctx context.Context, conn net.Conn, from socks5.Addr, identity string) error {
 	bound := socks5Bound(conn.LocalAddr())
-	// A refusal during a cut is the failed end.
-	refuse := func() {
-		if p.srv.cutting() {
-			abort(conn)
-			return
-		}
-		refuseSOCKS5(conn, socks5.GeneralFailure, bound)
-	}
+	refuse := func() { refuseSOCKS5(conn, socks5.GeneralFailure, bound) }
 	d, err := p.srv.tunnelDemux()
 	if err != nil {
 		refuse()
@@ -280,7 +256,6 @@ func (p *Proxy) serveSOCKS5Associate(ctx context.Context, conn net.Conn, from so
 
 	assoc := newSOCKSAssociation(ctx, p, relay, from, addrPort(conn.RemoteAddr()).Addr())
 	tun := newConnectUDPTunnel(d, sess, assoc, cancel)
-	defer tun.noSender()
 	sess.closer = &socksAssociationCloser{tun: tun, control: conn}
 	if !d.publishTunnel(tun) {
 		_ = relay.Close()
@@ -288,31 +263,26 @@ func (p *Proxy) serveSOCKS5Associate(ctx context.Context, conn net.Conn, from so
 		return errors.New("the proxy is at capacity or shutting down")
 	}
 	defer tun.close()
-	if !p.srv.trackRegistered(tun) {
+	if !p.srv.registerConn(sess, conn, sess.closer) {
 		_ = relay.Close()
 		abort(conn)
 		return ErrProxyClosed
 	}
-	defer p.srv.untrack(tun)
+	defer p.srv.finish(sess, conn)
+	defer tun.noSender()
 	if err := p.srv.admitSession(sess, nil); err != nil {
 		_ = relay.Close()
-		if errors.Is(err, errSessionEnded) {
-			abort(conn)
-			return err
-		}
-		return errors.New("the entries changed while the association was admitted")
+		abort(conn)
+		return err
 	}
-	defer p.srv.untrackSession(sess)
 
 	relayAddr := addrPort(relay.LocalAddr())
 	tun.accept(assoc)
 	if err := socks5.WriteReply(conn, socks5.Succeeded, socks5.Addr{IP: relayAddr.Addr(), Port: relayAddr.Port()}); err != nil {
-		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 		_ = relay.Close()
 		return err
 	}
-	// RFC 1928 section 7 ends the association with the connection, so it is read until
-	// the client closes it.
 	go func() {
 		_, err := io.Copy(io.Discard, conn)
 		if err == nil {
@@ -326,8 +296,6 @@ func (p *Proxy) serveSOCKS5Associate(ctx context.Context, conn net.Conn, from so
 	return nil
 }
 
-// socksAssociationCloser ends an association with its control connection, the normal end of
-// both once the tunnel ended what it carries.
 type socksAssociationCloser struct {
 	tun     *connectUDPTunnel
 	control net.Conn
@@ -335,11 +303,7 @@ type socksAssociationCloser struct {
 
 func (c *socksAssociationCloser) endBy(cs cause, deadline time.Time) error {
 	_ = c.tun.endBy(cs, deadline)
-	if formOf(framed, cs, false) == formFailed {
-		abortBy(c.control, deadline)
-		return nil
-	}
-	closeNormallyBy(c.control, deadline)
+	endConn(c.control, framed, cs, deadline)
 	return nil
 }
 

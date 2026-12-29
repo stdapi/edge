@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -143,7 +144,7 @@ func (p *Proxy) ListenAndServeTransparentUDP(addr string) error {
 // Beyond that the origin longest without a live connection is reclaimed, and with every origin
 // holding one a connection to a new origin is refused.
 func (p *Proxy) ServeTransparentUDP(pc net.PacketConn) error {
-	if p.srv.closing.Load() {
+	if p.srv.stopping.Load() {
 		_ = pc.Close()
 		return ErrProxyClosed
 	}
@@ -154,12 +155,10 @@ func (p *Proxy) ServeTransparentUDP(pc net.PacketConn) error {
 	}
 	defer d.close()
 
-	// A refused registration means a shutdown started; the socket is only closed through the
-	// demux, so serving would leave run reading forever.
-	if !p.srv.tryTrackDemux(d) {
+	if !p.srv.trackDemux(d) {
 		return ErrProxyClosed
 	}
-	defer p.srv.untrackDemux(d)
+	defer untrack(p.srv, p.srv.demuxes, d)
 
 	return d.run()
 }
@@ -183,9 +182,6 @@ type quicDemux struct {
 
 	resetSecret *quicResetSecret
 
-	// h3 serves every terminating stack, so one shutdown sends every GOAWAY.
-	h3 *http3.Server
-
 	// tag recognizes the connection IDs the terminating stacks emit with nothing kept per
 	// connection. It, resetSecret and socketResetKey are set once, when the first connection is
 	// terminated.
@@ -199,14 +195,6 @@ type quicDemux struct {
 	// from the address the client targeted, one per CONNECT-UDP tunnel so a connection stays
 	// with the identity that opened it, and one under the zero key anywhere else.
 	intercepts map[interceptKey]*quicIntercept
-	// raw holds the QUIC connections a [QUIC] handler is serving, what a shutdown waits on.
-	// accepted holds every connection taken off a listener until it is done with, what a
-	// cut closes.
-	raw      map[*quic.Conn]struct{}
-	accepted map[*quic.Conn]struct{}
-	// ending lists the datagram flows taken off their client's flow, by eviction or at
-	// udpFlowIdle, until their closer ended, so the drain and the cut find them, I5.
-	ending map[*udpFlow]flowKey
 
 	wg sync.WaitGroup
 
@@ -220,14 +208,8 @@ type quicDemux struct {
 
 	closeOnce sync.Once
 
-	mu sync.Mutex
-	// draining refuses the connections and the flows that arrive after the start of a drain,
-	// but a flow in a tunnel that arrived before it, and closing, set from the start of the
-	// cut, refuses every placement. Both are written and,
-	// on the paths that publish state, read under mu, so a publication is either refused or
-	// visible to the first snapshot the shutdown or the cut takes.
-	draining atomic.Bool
-	closing  atomic.Bool
+	mu      sync.Mutex
+	stopped atomic.Bool
 
 	socketResetKey quic.StatelessResetKey
 
@@ -331,8 +313,6 @@ type quicConn struct {
 	doomed bool
 }
 
-// end ends the context of the connection's session. Whoever removes a connection, or marks it
-// rejected, has to call it.
 func (c *quicConn) end() {
 	if c.cancel != nil {
 		c.cancel()
@@ -369,8 +349,6 @@ type udpFlow struct {
 	inSeq        atomic.Uint64
 	// queued counts the bytes waiting in outQ.
 	queued atomic.Int64
-	// handling counts the handler runs in progress, one per direction at most.
-	handling atomic.Int32
 	// closed is written under the demux lock and read without it.
 	closed atomic.Bool
 	// overflowed records that the queue dropped a datagram, so the first drop is logged.
@@ -460,31 +438,10 @@ func (it *quicIntercept) deliver(addr net.Addr, datagram []byte, owned bool) {
 	it.conn.deliver(addr, datagram, owned)
 }
 
-// closeIntercept tears one stack down. The listener goes first, so the accept loop returns the
-// error it filters, then the packet conn, unblocking the read Transport.Close waits on.
 func (d *quicDemux) closeIntercept(it *quicIntercept) {
 	closeListener(it.listener)
 	it.conn.Close()
 	_ = it.transport.Close()
-}
-
-// waitHandshake waits for the handshake of qc to complete, until deadline or stop at most. A
-// connection closed in its handshake gets APPLICATION_ERROR in place of its own code, and the
-// client's last flight is usually one round trip away.
-func waitHandshake(qc *quic.Conn, deadline time.Time, stop <-chan struct{}) {
-	select {
-	case <-qc.HandshakeComplete():
-		return
-	default:
-	}
-	t := time.NewTimer(time.Until(deadline))
-	defer t.Stop()
-	select {
-	case <-qc.HandshakeComplete():
-	case <-qc.Context().Done():
-	case <-stop:
-	case <-t.C:
-	}
 }
 
 // quicListener is a QUIC listener, early or not.
@@ -493,8 +450,6 @@ type quicListener interface {
 	Close() error
 }
 
-// closeListener closes ln, then the connections it queued without being accepted, which
-// Accept keeps returning before the close error.
 func closeListener(ln quicListener) {
 	_ = ln.Close()
 	for {
@@ -510,14 +465,10 @@ func closeListener(ln quicListener) {
 // nothing to report.
 const h3NoError quic.ApplicationErrorCode = 0x100
 
-// closeNoError closes qc with the no-error code of the protocol it negotiated, since the
-// application error space belongs to that protocol. An h3 connection served stream by stream
-// still gets H3_NO_ERROR.
 func closeNoError(qc *quic.Conn) error {
-	return closeQUIC(qc, noErrorCode(qc), time.Now().Add(alertWriteTimeout))
+	return closeQUIC(qc, noErrorCode(qc), time.Now().Add(flushTimeout))
 }
 
-// noErrorCode is the application error code of the normal end of qc.
 func noErrorCode(qc *quic.Conn) quic.ApplicationErrorCode {
 	if qc.ConnectionState().TLS.NegotiatedProtocol == "h3" {
 		return h3NoError
@@ -525,17 +476,11 @@ func noErrorCode(qc *quic.Conn) quic.ApplicationErrorCode {
 	return 0
 }
 
-// closeAcceptedBy is the normal end of a QUIC connection the proxy accepted: its
-// CONNECTION_CLOSE once the peer closed the connection or at deadline, so the stream data queued
-// on it reaches the peer first. quic-go reports no acknowledgement, and its HTTP/3 server waits
-// for its clients to close in the same way at its graceful shutdown.
 func closeAcceptedBy(qc *quic.Conn, deadline time.Time) error {
 	waitPeerClose(qc, deadline)
 	return closeNoError(qc)
 }
 
-// waitPeerClose returns once the peer closed qc or at deadline, at once when qc is in its
-// handshake.
 func waitPeerClose(qc *quic.Conn, deadline time.Time) {
 	select {
 	case <-qc.HandshakeComplete():
@@ -550,8 +495,6 @@ func waitPeerClose(qc *quic.Conn, deadline time.Time) {
 	t.Stop()
 }
 
-// failedCode is the application error code of the failed end of qc: H3_INTERNAL_ERROR under
-// h3, 0x1 under any other protocol.
 func failedCode(qc *quic.Conn) quic.ApplicationErrorCode {
 	if qc.ConnectionState().TLS.NegotiatedProtocol == "h3" {
 		return quic.ApplicationErrorCode(http3.ErrCodeInternalError)
@@ -559,9 +502,8 @@ func failedCode(qc *quic.Conn) quic.ApplicationErrorCode {
 	return 1
 }
 
-// closeFailed gives qc its failed end.
 func closeFailed(qc *quic.Conn) error {
-	return closeQUIC(qc, failedCode(qc), time.Now().Add(alertWriteTimeout))
+	return closeQUIC(qc, failedCode(qc), time.Now().Add(flushTimeout))
 }
 
 // alertNoApplicationProtocol is the alert crypto/tls ends a TLS handshake with when no
@@ -584,102 +526,48 @@ var (
 	errInterceptsBusy     = errors.New("every terminating stack has live connections")
 )
 
-// quicConnCloser ends one QUIC connection. Every connection here is terminated by the proxy
-// and owns its own state, so closing one closes exactly it.
 type quicConnCloser struct {
 	d    *quicDemux
 	conn *quicConn
-	// legs is the context of the handler serving the connection, the origin legs of which the
-	// closer ends too.
-	legs  atomic.Pointer[QUICCtx]
-	flow  flowKey
-	odcid string
-	// ran is set once the closer ran, for a context published after it.
-	ran atomic.Bool
+	legs atomic.Pointer[QUICCtx]
+	flow flowKey
 }
 
-// onFlowLocked returns the flow of the connection while the connection is still on it, compared
-// by identity, the key may be held by a later connection of the same client. d.mu must be held.
-func (c *quicConnCloser) onFlowLocked() (*quicFlow, bool) {
-	flow := c.d.flows[c.flow]
-	return flow, flow != nil && flow.conns[c.odcid] == c.conn
-}
-
-// inFlight reports whether a stream of the connection is in flight.
 func (c *quicConnCloser) inFlight() bool {
 	q := c.legs.Load()
 	return q != nil && q.streams.Load() > 0
 }
 
 func (c *quicConnCloser) endBy(cs cause, deadline time.Time) error {
-	c.ran.Store(true)
-	end := closeNoError
-	if formOf(framed, cs, false) == formFailed {
-		end = closeFailed
-	}
-	// The origin legs end first, so a handler woken by the end of the client leg cannot fail
-	// them.
+	failed := formOf(framed, cs) == formFailed
 	if q := c.legs.Load(); q != nil {
-		q.endLegs(formOf(framed, cs, false) == formFailed, deadline)
+		q.endLegs(failed, deadline)
 	}
-	c.d.mu.Lock()
-	flow, ok := c.onFlowLocked()
-	if !ok {
-		c.d.mu.Unlock()
-		return nil
-	}
-	conn := c.conn
-	if qc := conn.qc; qc != nil && !c.d.closing.Load() {
-		var stop <-chan struct{}
-		if t := c.flow.tunnel; t != nil {
-			stop = t.refused
-		}
-		// Session.Close of the connection waits for its handshake, on its flow, so the end of
-		// its tunnel finds the connection and ends it first, I3. Neither the cut nor the end of
-		// its tunnel waits, which keeps the deadline for the normal end of the tunnel, I2.
-		c.d.mu.Unlock()
-		waitHandshake(qc, deadline, stop)
-		c.d.mu.Lock()
-		if flow, ok = c.onFlowLocked(); !ok {
-			c.d.mu.Unlock()
-			return nil
-		}
-	}
-	if conn.state == connTerminated && conn.qc == nil {
-		// The tag delivers this connection's packets with no state to drop, so removing it
-		// would let the handshake finish unobserved. accept ends a doomed connection when the
-		// server takes it, the adopt TTL when it never does.
-		conn.doomed = true
-		conn.sess = nil
-		conn.end()
-		c.d.mu.Unlock()
-		return nil
-	}
-	qc := conn.qc
-	it := c.d.detachConnLocked(flow, conn)
-	c.d.mu.Unlock()
 
-	var err error
-	if qc != nil {
-		// Outside the lock, quic-go writes a CONNECTION_CLOSE from here.
-		if cs == causeReturned && !c.inFlight() {
-			// The return of a QUIC handler ends a connection its peer may still be reading,
-			// whatever its ALPN. A cause of the proxy ends it at once.
-			err = closeAcceptedBy(qc, deadline)
-		} else {
-			err = end(qc)
-		}
+	c.d.mu.Lock()
+	qc := c.conn.qc
+	if qc == nil {
+		c.conn.doomed = true
+		c.conn.sess = nil
+		c.d.mu.Unlock()
+		return nil
 	}
-	c.d.releaseIntercept(it)
-	return err
+	var it *quicIntercept
+	if flow := c.d.flows[c.flow]; flow != nil && flow.conns[c.conn.odcid] == c.conn {
+		it = c.d.detachConnLocked(flow, c.conn)
+	}
+	c.d.mu.Unlock()
+	defer c.d.releaseIntercept(it)
+
+	switch {
+	case failed:
+		return closeFailed(qc)
+	case cs == causeReturned && !c.inFlight():
+		return closeAcceptedBy(qc, deadline)
+	}
+	return closeNoError(qc)
 }
 
-// udpFlowCloser ends one datagram flow. The flow is the whole of what its session covers, so
-// closing the session closes exactly that.
-//
-// It does not bar the destination afterwards. Every datagram is routed on the tree as it
-// stands, so what a client may reach is the tree's answer and not a memory of this close: a
-// client that keeps sending opens a new flow exactly when an entry still admits it.
 type udpFlowCloser struct {
 	d    *quicDemux
 	u    *udpFlow
@@ -691,53 +579,11 @@ func (c *udpFlowCloser) endBy(cs cause, deadline time.Time) error {
 	return nil
 }
 
-// handling reports whether a handler of the flow runs, which the cut waits for as for the
-// handler of any other unit.
-func (c *udpFlowCloser) handling() bool { return c.u.handling.Load() > 0 }
-
-// appendSessions adds the sessions of what this demux serves to own, and those of the units in a
-// tunnel to inner, which the cut leaves to the closer of the tunnel, or to their own closer for
-// a flow already ending.
-func (d *quicDemux) appendSessions(own, inner []*Session) ([]*Session, []*Session) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for from, flow := range d.flows {
-		out := &own
-		if from.tunnel != nil {
-			out = &inner
-		}
-		for _, conn := range flow.conns {
-			if conn.sess != nil {
-				*out = append(*out, conn.sess)
-			}
-		}
-		for _, u := range flow.udp {
-			if u.sess != nil {
-				*out = append(*out, u.sess)
-			}
-		}
-	}
-	for u, from := range d.ending {
-		if u.sess == nil {
-			continue
-		}
-		if from.tunnel != nil {
-			inner = append(inner, u.sess)
-		} else {
-			own = append(own, u.sess)
-		}
-	}
-	return own, inner
-}
-
 func newQUICDemux(p *Proxy, pc net.PacketConn) (*quicDemux, error) {
 	d := &quicDemux{
 		p:         p,
 		pc:        pc,
 		flows:     make(map[flowKey]*quicFlow),
-		ending:    make(map[*udpFlow]flowKey),
-		raw:       make(map[*quic.Conn]struct{}),
-		accepted:  make(map[*quic.Conn]struct{}),
 		done:      make(chan struct{}),
 		maxStacks: maxIntercepts,
 	}
@@ -782,18 +628,15 @@ type quicCarrier struct {
 
 type quicCarrierKey struct{}
 
-// startTermination derives the keys and brings up the shared HTTP/3 server on first use.
-//
-// The fields are written under the lock because a shutdown may read them from another
-// goroutine at any point after the first terminated connection.
+// startTermination derives the keys on first use.
 func (d *quicDemux) startTermination() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.closing.Load() {
+	if d.stopped.Load() {
 		return ErrProxyClosed
 	}
-	if d.h3 != nil {
+	if d.tag.Load() != nil {
 		return nil
 	}
 	if d.p.cfg.ca == nil {
@@ -806,28 +649,6 @@ func (d *quicDemux) startTermination() error {
 	}
 	socketResetKey := resetSecret.addrKey(addrPort(d.pc.LocalAddr()))
 
-	d.h3 = &http3.Server{
-		Handler:        http.HandlerFunc(d.p.serveTerminatedRequest),
-		MaxHeaderBytes: d.p.cfg.server.maxHeaderBytes,
-		IdleTimeout:    d.p.cfg.server.idleTimeout,
-		Logger:         d.p.cfg.logger,
-		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
-			ctx = d.p.srv.cutChild(ctx)
-			carrier, _ := c.Context().Value(quicCarrierKey{}).(*quicCarrier)
-			if carrier == nil || carrier.sess == nil {
-				return ctx
-			}
-			// The requests of the connection end with its session, I1, and with the connection.
-			ctx, cancel := context.WithCancel(ctx)
-			carrier.sess.armRequests(cancel, ctx)
-			d.p.srv.endIdleH3(ctx, c, carrier.sess)
-			return context.WithValue(ctx, sessionKey{}, carrier.sess)
-		},
-	}
-	if d.draining.Load() {
-		// Brought up for a connection that arrived before the drain, it drains at once.
-		go func(h3 *http3.Server) { _ = h3.Shutdown(context.Background()) }(d.h3)
-	}
 	d.resetSecret = resetSecret
 	d.socketResetKey = socketResetKey
 	// Stored last, so a loaded tag guarantees the reset keys beside it are readable.
@@ -835,13 +656,8 @@ func (d *quicDemux) startTermination() error {
 	return nil
 }
 
-// lateH3 is a server of its own for a connection terminated after the start of the drain, which
-// the drained server refuses.
-func (d *quicDemux) lateH3() *http3.Server { return newLateH3(d.h3) }
-
 // interceptForLocked returns the stack terminating the connections of client to origin,
-// created on first use. Creation shares the closing critical section with the cut, so no stack
-// appears once the cut began, and the caller closes any evicted stack once off the lock.
+// created on first use. The caller closes any evicted stack once off the lock.
 func (d *quicDemux) interceptForLocked(client net.Addr, origin netip.AddrPort) (*quicIntercept, *quicIntercept, error) {
 	key := interceptKey{}
 	if ta, ok := client.(*tunnelAddr); ok {
@@ -924,7 +740,7 @@ func (d *quicDemux) interceptForLocked(client net.Addr, origin netip.AddrPort) (
 		}
 		return nil
 	}
-	// Taken early, so Session.Close and a cut reach a connection still in its handshake.
+	// Taken early, so Session.Close reaches a connection still in its handshake.
 	ln, err := transport.ListenEarly(d.quicTLSConfig(), cfg)
 	if err != nil {
 		dpc.Close()
@@ -959,113 +775,55 @@ func (d *quicDemux) stackResetKey(key interceptKey) (quic.StatelessResetKey, err
 	}
 }
 
-// acceptLoop takes the connections one stack terminates and serves each in the kind its
-// ClientHello named. The negotiated protocol is the same answer read off the finished
-// handshake, so nothing here can disagree with what was decided before the datagrams were
-// handed over.
 func (d *quicDemux) acceptLoop(it *quicIntercept) {
 	for {
 		qc, err := it.listener.Accept(d.ctx)
 		if err != nil {
 			return
 		}
-		// Recorded on this goroutine, so a cut reaches the connection before anything else
-		// has run for it.
-		d.mu.Lock()
-		closing := d.closing.Load()
-		if !closing {
-			d.accepted[qc] = struct{}{}
-		}
-		d.mu.Unlock()
-		if closing {
-			_ = closeNoError(qc)
-			continue
-		}
-		// Off the WaitGroup, a handler that ignores its cut would otherwise keep the socket.
 		go d.serveQUICConn(qc)
 	}
 }
 
 func (d *quicDemux) serveQUICConn(qc *quic.Conn) {
-	defer func() {
-		d.mu.Lock()
-		delete(d.accepted, qc)
-		d.mu.Unlock()
-	}()
 	sess := d.accept(qc)
 	if sess == nil {
 		return
 	}
+	defer func() { _ = sess.endBy(causeOfQUIC(qc), time.Now().Add(flushTimeout)) }()
 	select {
 	case <-qc.HandshakeComplete():
 	case <-qc.Context().Done():
 		return
 	}
-	if d.closing.Load() {
-		// The handshake ended after the cut started.
-		_ = closeNoError(qc)
-		return
-	}
-	if cl, ok := sess.closer.(*quicConnCloser); ok && cl.ran.Load() {
-		// The closer ran during the handshake, waits for it and ends the connection with the
-		// form of its cause, I1.
-		return
-	}
 	state := qc.ConnectionState().TLS
 	sess.tlsState.Store(&state)
 
-	if sess.kind == KindHTTP {
-		sess.setProtocol(HTTP3)
-		srv := d.h3
-		if d.draining.Load() {
-			srv = d.lateH3()
-		}
-		err := srv.ServeQUICConn(qc)
-		if errors.Is(err, http.ErrServerClosed) && qc.Context().Err() == nil && srv == d.h3 && !d.closing.Load() {
-			// The drain shut the server down between the check and the serve.
-			err = d.lateH3().ServeQUICConn(qc)
-		}
-		// Refused or failed before it was established, the connection is still open.
-		_ = closeNoError(qc)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			d.p.cfg.logger.Debug("edge: HTTP/3 connection closed", slog.String("error", err.Error()))
-		}
+	if sess.kind != KindHTTP {
+		d.serveRawQUIC(qc, sess)
 		return
 	}
-
-	d.serveRawQUIC(qc, sess)
+	sess.setProtocol(HTTP3)
+	err := d.p.srv.terminatedH3.ServeQUICConn(qc)
+	_ = closeNoError(qc)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		d.p.cfg.logger.Debug("edge: HTTP/3 connection closed", slog.String("error", err.Error()))
+	}
 }
 
-// serveRawQUIC runs the [QUIC] handler admitting this authority.
 func (d *quicDemux) serveRawQUIC(qc *quic.Conn, sess *Session) {
-	d.mu.Lock()
-	closing := d.closing.Load()
-	if !closing {
-		d.raw[qc] = struct{}{}
-	}
-	d.mu.Unlock()
-	if closing {
-		_ = closeNoError(qc)
+	if !sess.handlers.enter() {
 		return
 	}
-	defer func() {
-		d.mu.Lock()
-		delete(d.raw, qc)
-		d.mu.Unlock()
-		// The closer ended it, and a connection with no closer ends here.
-		_ = closeNoError(qc)
-	}()
-	// A refusal is a normal cause, which ends the connection through its closer, I1.
-	refuse := func() { _ = sess.endBy(causeRefused, time.Now().Add(alertWriteTimeout)) }
+	defer sess.leave()
+	refuse := func() { _ = sess.endBy(causeRefused, time.Now().Add(flushTimeout)) }
 
 	e, params := d.p.admitWith(sess.target, KindQUIC)
 	if e == nil {
-		// The entry went away between the decision and the handshake completing.
 		refuse()
 		return
 	}
 	sess.entry.Store(e)
-	// Replayed once stored, so a commit in between is seen here and by every later sweep.
 	if sess.Stale() {
 		refuse()
 		return
@@ -1090,13 +848,11 @@ func (d *quicDemux) serveRawQUIC(qc *quic.Conn, sess *Session) {
 	defer c.close()
 	if cl, ok := sess.closer.(*quicConnCloser); ok {
 		cl.legs.Store(c)
-		if cl.ran.Load() {
-			c.endLegs(false, time.Now().Add(alertWriteTimeout))
+		if sess.end.first() != causeNone {
+			return
 		}
 	}
 
-	// The cut waits for the handler as for the handler of any other session.
-	d.p.srv.startServing(sess)
 	err := runKindHandler(d.p, sess, func() error { return handler(c) })
 	cs := causeReturned
 	if err != nil {
@@ -1104,13 +860,10 @@ func (d *quicDemux) serveRawQUIC(qc *quic.Conn, sess *Session) {
 			slog.String("target", sess.target.String()), slog.String("error", err.Error()))
 		cs = causeHandlerErr
 	}
-	// The closer runs once the stream relays the handler started ended, I1, unless another
-	// cause ends the session first.
 	for c.streams.Load() > 0 && sess.end.first() == causeNone {
 		time.Sleep(5 * time.Millisecond)
 	}
-	d.p.srv.stopServing(sess)
-	_ = sess.endBy(cs, time.Now().Add(alertWriteTimeout))
+	_ = sess.endBy(cs, time.Now().Add(flushTimeout))
 }
 
 // evictableLocked returns the stack unused the longest, or nil when every one has live
@@ -1148,17 +901,15 @@ func (d *quicDemux) adopt(ctx context.Context, carrier *quicCarrier) {
 	}
 }
 
-// endTerminated removes conn once its connection has ended, when its ODCID still maps to it. A
-// later connection of the same client may reuse the ODCID.
 func (d *quicDemux) endTerminated(from flowKey, conn *quicConn) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	flow := d.flows[from]
-	if flow == nil {
-		return
-	}
-	if flow.conns[conn.odcid] == conn && conn.state == connTerminated {
+	sess, accepted := conn.sess, conn.qc != nil
+	if flow := d.flows[from]; flow != nil && flow.conns[conn.odcid] == conn && conn.state == connTerminated {
 		d.removeConnLocked(flow, conn)
+	}
+	d.mu.Unlock()
+	if sess != nil && !accepted {
+		_ = sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 	}
 }
 
@@ -1270,7 +1021,7 @@ func (d *quicDemux) run() error {
 	for {
 		n, addr, err := d.pc.ReadFrom(buf)
 		if err != nil {
-			if d.p.srv.closing.Load() {
+			if d.p.srv.stopping.Load() {
 				return ErrProxyClosed
 			}
 			if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
@@ -1374,10 +1125,9 @@ func (d *quicDemux) dispatchLong(addr net.Addr, from flowKey, datagram []byte, o
 			d.refuseStateless(addr, from, version, dcid, scid, "the proxy opened it upstream, a request loop")
 			return
 		}
-		if d.closing.Load() {
-			// The cut refuses a new connection as the drain does, docs/lifecycle.md Refusals.
+		if d.stopped.Load() {
 			d.mu.Unlock()
-			d.refuseStateless(addr, from, version, dcid, scid, "the proxy is closing")
+			d.refuseStateless(addr, from, version, dcid, scid, "the proxy is shutting down")
 			return
 		}
 		conn := d.admitConnLocked(from, addr, string(dcid), now)
@@ -1385,13 +1135,8 @@ func (d *quicDemux) dispatchLong(addr net.Addr, from flowKey, datagram []byte, o
 			conn.version = version
 			conn.scidLen = uint8(copy(conn.scid[:], scid)) //nolint:gosec // dispatchLong refuses an ID past 20 bytes
 		}
-		draining := d.draining.Load()
 		d.mu.Unlock()
-		switch {
-		case conn != nil && draining:
-			// The first Initial of the connection arrived after the start of the drain.
-			d.refuseConn(from, conn, quic.ConnectionRefused, "the proxy is draining")
-		case conn != nil:
+		if conn != nil {
 			d.sniff(from, conn, datagram, owned)
 		}
 		return
@@ -1608,10 +1353,6 @@ func (d *quicDemux) dispatchDatagram(client net.Addr, from flowKey, datagram []b
 		u.enqueue(datagram, owned)
 		return true
 	}
-	if from.tunnel != nil && from.tunnel.refusing.Load() {
-		// A tunnel that began its end opens no flow, I3.
-		return true
-	}
 	if flow == nil && d.ownSource(from) {
 		d.p.cfg.logger.Debug("edge: datagram dropped",
 			slog.String("client", from.String()),
@@ -1668,7 +1409,6 @@ func (d *quicDemux) openUDPFlow(client net.Addr, from flowKey, origin netip.Addr
 		target: target,
 		outQ:   make(chan udpDatagram, udpQueue),
 	}
-	sess.closer = &udpFlowCloser{d: d, u: u, flow: from}
 	u.sink = &udpSink{d: d, u: u}
 	u.out = u.newCtx(false, origin)
 	u.in = u.newCtx(true, origin)
@@ -1678,12 +1418,7 @@ func (d *quicDemux) openUDPFlow(client net.Addr, from flowKey, origin netip.Addr
 	evicted, ok := d.publishUDPLocked(from, client, u)
 	d.mu.Unlock()
 	if evicted != nil {
-		// Off the read loop, the closer may wait for the normal end of a chained exit, and the
-		// close of the demultiplexer waits for it, counted under the lock of the eviction.
-		go func() {
-			defer d.wg.Done()
-			d.endUDPFlow(from, evicted, causeIdle)
-		}()
+		go d.endUDPFlow(from, evicted, causeIdle)
 	}
 	if !ok {
 		cancel()
@@ -1759,7 +1494,7 @@ func (d *quicDemux) fillSession(sess *Session, client net.Addr) {
 		via := ta.tunnel.sess
 		sess.remoteAddr, sess.localAddr = via.remoteAddr, via.localAddr
 		sess.identity = via.identity
-		sess.via = via
+		sess.via, sess.carrier = via, via
 		return
 	}
 	sess.remoteAddr = client
@@ -1767,13 +1502,8 @@ func (d *quicDemux) fillSession(sess *Session, client net.Addr) {
 	sess.transparent = true
 }
 
-// publishUDPLocked places a datagram flow in its client's flow, and returns the flow it took off
-// to make room, the least recently used, for the caller to end off the lock. It refuses every
-// flow once the cut started, and during a drain a flow in no tunnel, under the lock the drain
-// and the cut take, so the flow is either refused or in the snapshot they take.
 func (d *quicDemux) publishUDPLocked(from flowKey, client net.Addr, u *udpFlow) (*udpFlow, bool) {
-	// A tunnel that arrived before the drain serves its new flows during it.
-	if d.closing.Load() || (d.draining.Load() && from.tunnel == nil) || d.udps >= maxUDPFlows {
+	if d.stopped.Load() || d.udps >= maxUDPFlows {
 		return nil, false
 	}
 	flow := d.flowLocked(from, client, time.Now())
@@ -1788,6 +1518,10 @@ func (d *quicDemux) publishUDPLocked(from flowKey, client net.Addr, u *udpFlow) 
 		}
 		u.reply = reply
 	}
+	u.sess.admitted = true
+	if !d.p.srv.registerSession(u.sess, &udpFlowCloser{d: d, u: u, flow: from}) {
+		return nil, false
+	}
 	var victim *udpFlow
 	if len(flow.udp) >= maxUDPPerFlow {
 		for _, other := range flow.udp {
@@ -1797,19 +1531,13 @@ func (d *quicDemux) publishUDPLocked(from flowKey, client net.Addr, u *udpFlow) 
 		}
 		delete(flow.udp, victim.id)
 		d.udps--
-		d.ending[victim] = from
-		// Under the lock close sets closing under, so the count comes before its wait.
-		d.wg.Add(1)
 	}
 	flow.udp[u.id] = u
 	d.udps++
-	// Off the WaitGroup, a handler that ignores its cut would otherwise keep the socket.
 	go d.runOutbound(from, u)
 	return victim, true
 }
 
-// runOutbound dials the origin, then serves the queued outbound datagrams of the flow in the
-// order they arrived.
 func (d *quicDemux) runOutbound(from flowKey, u *udpFlow) {
 	defer func() {
 		for len(u.outQ) > 0 {
@@ -1826,7 +1554,6 @@ func (d *quicDemux) runOutbound(from flowKey, u *udpFlow) {
 	d.mu.Lock()
 	if u.closed.Load() {
 		d.mu.Unlock()
-		// A leg a dial opens after the closer ran gets its failed end, I1.
 		abort(upstream)
 		return
 	}
@@ -1838,32 +1565,43 @@ func (d *quicDemux) runOutbound(from flowKey, u *udpFlow) {
 	for {
 		select {
 		case dg := <-u.outQ:
-			u.queued.Add(-int64(len(dg.b)))
-			d.serveDatagram(u, dg.b, false)
-			dg.release()
+			d.serveOutbound(u, dg)
 		case <-done:
 			return
 		}
 	}
 }
 
-// serveDatagram routes one datagram and runs the handler that serves it. The entry is resolved
-// on the tree as it stands, so an entry removed while the flow is open stops it here rather
-// than at the next flow.
-func (d *quicDemux) serveDatagram(u *udpFlow, payload []byte, inbound bool) {
-	if inbound {
-		d.serveDatagramOn(u, &u.in, payload)
+func (d *quicDemux) serveOutbound(u *udpFlow, dg udpDatagram) {
+	if !u.sess.handlers.enter() {
+		dg.release()
 		return
 	}
-	d.serveDatagramOn(u, &u.out, payload)
+	defer u.sess.leave()
+	for {
+		u.queued.Add(-int64(len(dg.b)))
+		d.serveDatagramOn(u, &u.out, dg.b)
+		dg.release()
+		select {
+		case dg = <-u.outQ:
+		default:
+			return
+		}
+	}
+}
+
+func (d *quicDemux) serveInbound(u *udpFlow, c *DatagramCtx, payload []byte) {
+	if u.sess.handlers.enter() {
+		defer u.sess.leave()
+		d.serveDatagramOn(u, c, payload)
+	}
 }
 
 // serveDatagramOn routes one datagram of the flow through c, the context of the direction and
-// the origin it arrived on.
+// the origin it arrived on, and runs the handler that serves it. The entry is resolved on the
+// tree as it stands, so an entry removed while the flow is open stops it here rather than at
+// the next flow.
 func (d *quicDemux) serveDatagramOn(u *udpFlow, c *DatagramCtx, payload []byte) {
-	// Counted before the check, so a cut that finds the flow closed waits for this handler.
-	u.handling.Add(1)
-	defer u.handling.Add(-1)
 	if u.closed.Load() {
 		return
 	}
@@ -1962,12 +1700,12 @@ func (d *quicDemux) alternate(u *udpFlow, addr string) (*udpAlt, error) {
 	}
 	d.mu.Unlock()
 	if err != nil {
-		// The closer of the flow ran during the dial, I1.
+		// The closer of the flow ran during the dial.
 		abort(conn)
 		return nil, err
 	}
 	if existing != nil {
-		closeLegBy(conn, time.Now().Add(alertWriteTimeout))
+		closeLegBy(conn, time.Now().Add(flushTimeout))
 		return existing, nil
 	}
 
@@ -1998,7 +1736,7 @@ func (d *quicDemux) runUDPAlternate(u *udpFlow, addr string, alt *udpAlt) {
 	for {
 		n, err := alt.conn.Read(buf)
 		if n > 0 || err == nil {
-			d.serveDatagramOn(u, &alt.in, buf[:n])
+			d.serveInbound(u, &alt.in, buf[:n])
 		}
 		if err == nil {
 			continue
@@ -2024,7 +1762,7 @@ func (d *quicDemux) runUDPFlow(from flowKey, u *udpFlow) {
 		_ = u.upstream.SetReadDeadline(u.idleDeadline())
 		n, err := u.upstream.Read(buf)
 		if n > 0 || err == nil {
-			d.serveDatagram(u, buf[:n], true)
+			d.serveInbound(u, &u.in, buf[:n])
 		}
 		if err != nil {
 			if isTimeout(err) && time.Since(u.lastUse()) < udpFlowIdle {
@@ -2032,7 +1770,7 @@ func (d *quicDemux) runUDPFlow(from flowKey, u *udpFlow) {
 				continue
 			}
 			// udpFlowIdle and the failed read of the origin socket end the flow through its
-			// closer, I1.
+			// closer.
 			c := causePeerFailed
 			if isTimeout(err) {
 				c = causeIdle
@@ -2052,8 +1790,6 @@ func (u *udpFlow) lastUse() time.Time { return time.Unix(0, u.lastSeenNano.Load(
 // touch records that a datagram travelled. Both directions call it, from their own goroutine.
 func (u *udpFlow) touch(now time.Time) { u.lastSeenNano.Store(now.UnixNano()) }
 
-// endLocked marks the flow closed and returns its sockets, the upstream one and the
-// alternates, for the caller to close outside the lock. d.mu must be held.
 func (u *udpFlow) endLocked() []net.Conn {
 	u.closed.Store(true)
 	if u.cancel != nil {
@@ -2072,18 +1808,15 @@ func (u *udpFlow) endLocked() []net.Conn {
 
 func (d *quicDemux) endUDPFlow(from flowKey, u *udpFlow, c cause) {
 	if u.sess != nil {
-		_ = u.sess.endBy(c, time.Now().Add(alertWriteTimeout))
+		_ = u.sess.endBy(c, time.Now().Add(flushTimeout))
 		return
 	}
-	d.removeUDPFlow(from, u, c, time.Now().Add(alertWriteTimeout))
+	d.removeUDPFlow(from, u, c, time.Now().Add(flushTimeout))
 }
 
-// removeUDPFlow takes u off its flow and closes its sockets. A flow ending at udpFlowIdle leaves
-// the clock of its tunnel as it is, so the tunnel ends with its last flow, RFC 9298 section 3.1.
 func (d *quicDemux) removeUDPFlow(from flowKey, u *udpFlow, c cause, deadline time.Time) {
 	d.mu.Lock()
 	if u.closed.Load() {
-		delete(d.ending, u)
 		d.mu.Unlock()
 		return
 	}
@@ -2098,16 +1831,11 @@ func (d *quicDemux) removeUDPFlow(from flowKey, u *udpFlow, c cause, deadline ti
 	d.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, conn := range conns {
-		// Each origin leg that has an end form gets its normal end before the closer returns.
 		wg.Go(func() { closeLegBy(conn, deadline) })
 	}
 	wg.Wait()
-	d.mu.Lock()
-	delete(d.ending, u)
-	d.mu.Unlock()
 }
 
-// closeLegBy gives an origin leg of a datagram flow its normal end by deadline.
 func closeLegBy(conn net.Conn, deadline time.Time) {
 	if cb, ok := conn.(interface{ closeBy(time.Time) error }); ok {
 		_ = cb.closeBy(deadline)
@@ -2119,9 +1847,6 @@ func closeLegBy(conn net.Conn, deadline time.Time) {
 // flowLocked returns the flow of one client socket, created on first sight, or nil at the flow
 // cap.
 func (d *quicDemux) flowLocked(from flowKey, client net.Addr, now time.Time) *quicFlow {
-	if from.tunnel != nil && from.tunnel.refusing.Load() {
-		return nil
-	}
 	flow := d.flows[from]
 	if flow == nil {
 		if len(d.flows) >= maxQUICFlows {
@@ -2144,7 +1869,7 @@ func (d *quicDemux) flowLocked(from flowKey, client net.Addr, now time.Time) *qu
 }
 
 func (d *quicDemux) admitConnLocked(from flowKey, client net.Addr, odcid string, now time.Time) *quicConn {
-	if d.closing.Load() || d.sniffing >= maxSniffingConns {
+	if d.stopped.Load() || d.sniffing >= maxSniffingConns {
 		return nil
 	}
 	flow := d.flowLocked(from, client, now)
@@ -2191,7 +1916,6 @@ func (d *quicDemux) removeConnLocked(flow *quicFlow, conn *quicConn) {
 	}
 	delete(flow.conns, conn.odcid)
 	if conn.state != connRejected {
-		// The memory of a refused connection is no unit.
 		flow.lastSeen = time.Now()
 	}
 	conn.end()
@@ -2205,9 +1929,6 @@ func (d *quicDemux) releaseInterceptLocked(conn *quicConn) {
 	}
 }
 
-// detachConnLocked removes conn and returns its stack, still counting the connection until
-// releaseIntercept, so the stack is not evicted before the CONNECTION_CLOSE is sent. d.mu must
-// be held.
 func (d *quicDemux) detachConnLocked(flow *quicFlow, conn *quicConn) *quicIntercept {
 	it := conn.stack
 	conn.stack = nil
@@ -2266,9 +1987,8 @@ func (d *quicDemux) sniff(from flowKey, conn *quicConn, datagram []byte, owned b
 		d.mu.Unlock()
 		return // still arriving
 	}
-	// Spawned under the lock close sets closing under, so this Add cannot race the Wait in
-	// close. A connection that arrived before a drain is placed during it.
-	if d.closing.Load() {
+	// Spawned under the lock stopAccepting takes, so this Add cannot race the Wait in close.
+	if d.stopped.Load() {
 		d.mu.Unlock()
 		d.refuseConn(from, conn, quic.ConnectionRefused, "the proxy is shutting down")
 		return
@@ -2433,8 +2153,6 @@ func (d *quicDemux) beginTermination(from flowKey, client net.Addr, conn *quicCo
 	sess.clientHello.Store(hello)
 	d.p.seedVerified(sess, hello.ServerName, target)
 	sess.servableAs = candidates
-	sess.closer = &quicConnCloser{d: d, conn: conn, flow: from, odcid: conn.odcid}
-
 	d.mu.Lock()
 	flow := d.flows[from]
 	if flow == nil || flow.conns[conn.odcid] != conn || conn.state != connPlacing {
@@ -2442,10 +2160,8 @@ func (d *quicDemux) beginTermination(from flowKey, client net.Addr, conn *quicCo
 		cancel()
 		return
 	}
-	// Inside the publish critical section, so a cut either refuses this connection or finds it
-	// in the snapshot it takes under the same lock. startTermination alone cannot guarantee
-	// that once the server is already up. A tunnel that began its end refuses it too.
-	if d.closing.Load() || from.tunnel != nil && from.tunnel.refusing.Load() {
+	sess.admitted = true
+	if d.stopped.Load() || !d.p.srv.registerSession(sess, &quicConnCloser{d: d, conn: conn, flow: from}) {
 		d.mu.Unlock()
 		cancel()
 		d.refuseConn(from, conn, quic.ConnectionRefused, "the proxy is shutting down")
@@ -2454,7 +2170,7 @@ func (d *quicDemux) beginTermination(from flowKey, client net.Addr, conn *quicCo
 	it, evicted, err := d.interceptForLocked(client, conn.origin)
 	if err != nil {
 		d.mu.Unlock()
-		cancel()
+		_ = sess.endBy(causeRefused, time.Now())
 		d.refuseConn(from, conn, quic.ConnectionRefused, err.Error())
 		return
 	}
@@ -2485,6 +2201,7 @@ func (d *quicDemux) beginTermination(from flowKey, client net.Addr, conn *quicCo
 		d.closeIntercept(evicted)
 	}
 	if withdrawn {
+		_ = sess.endBy(causeRefused, time.Now())
 		d.logRefused(from, "the authority was withdrawn while the connection was starting")
 		d.sendRefusal(client, conn, quic.ConnectionRefused)
 	}
@@ -2566,13 +2283,12 @@ func (d *quicDemux) sweepIdle() {
 	var stale []staleFlow
 	var tunnels []*connectUDPTunnel
 	var expired []expiredConn
+	var neverAccepted []*Session
 	for from, flow := range d.flows {
 		for _, conn := range flow.conns {
 			switch conn.state {
 			case connSniffing, connPlacing:
 				if now.Sub(conn.lastSeen) > quicSniffTTL {
-					// The read loop feeds the reassembler it loaded under the lock, so it can go
-					// here, and the memory of the refusal holds no buffer.
 					d.setStateLocked(conn, connRejected)
 					conn.lastSeen = now
 					conn.sniffer = nil
@@ -2586,11 +2302,11 @@ func (d *quicDemux) sweepIdle() {
 					d.removeConnLocked(flow, conn)
 				}
 			case connTerminated:
-				// Removed when its connection context ends, unless the handshake never
-				// reached the server and no AfterFunc was registered.
 				if conn.qc == nil && now.Sub(conn.lastSeen) > quicAdoptTTL {
-					// It ended when its packets stopped.
 					last := flow.lastSeen
+					if conn.sess != nil {
+						neverAccepted = append(neverAccepted, conn.sess)
+					}
 					d.removeConnLocked(flow, conn)
 					flow.lastSeen = last
 					if conn.lastSeen.After(last) {
@@ -2603,14 +2319,10 @@ func (d *quicDemux) sweepIdle() {
 			if now.Sub(u.lastUse()) > udpFlowIdle {
 				delete(flow.udp, key)
 				d.udps--
-				d.ending[u] = from
 				stale = append(stale, staleFlow{from: from, u: u})
 			}
 		}
 		if len(flow.conns) == 0 && len(flow.udp) == 0 {
-			// A socket's state is bookkeeping and goes quickly. A tunnel is closed once
-			// nothing has lived in it for udpFlowIdle, the floor RFC 9298 sets for closing
-			// on inactivity.
 			idle := quicSniffTTL
 			if from.tunnel != nil {
 				idle = udpFlowIdle
@@ -2630,8 +2342,10 @@ func (d *quicDemux) sweepIdle() {
 		d.sendRefusal(r.client, r.conn, quic.ConnectionRefused)
 	}
 	var ending sync.WaitGroup
+	for _, sess := range neverAccepted {
+		ending.Go(func() { _ = sess.endBy(causeTimeout, time.Now().Add(flushTimeout)) })
+	}
 	for _, s := range stale {
-		// udpFlowIdle ends the flow through its closer, I1.
 		ending.Go(func() { d.endUDPFlow(s.from, s.u, causeIdle) })
 	}
 	defer ending.Wait()
@@ -2639,9 +2353,7 @@ func (d *quicDemux) sweepIdle() {
 		d.closeIntercept(it)
 	}
 	for _, t := range tunnels {
-		// udpFlowIdle is a timer, which ends the tunnel through its closer, I1. The closers run
-		// together, so the sweep waits T at most.
-		ending.Go(func() { _ = t.sess.endBy(causeIdle, time.Now().Add(alertWriteTimeout)) })
+		ending.Go(func() { _ = t.sess.endBy(causeIdle, time.Now().Add(flushTimeout)) })
 	}
 }
 
@@ -2685,171 +2397,69 @@ func (d *quicDemux) sweepRepliesLocked() {
 	}
 }
 
-// shutdown drains the demux. Nothing new is placed, the HTTP/3 server tells its clients with a
-// GOAWAY and waits for their connections to end, and the connections a handler owns are waited on until
-// ctx is done. The read loop keeps running through all of it, because what is being drained
-// only finishes if its datagrams still arrive.
-func (d *quicDemux) shutdown(ctx context.Context) error {
+func (d *quicDemux) stopAccepting() {
 	d.mu.Lock()
-	d.draining.Store(true)
-	h3 := d.h3
-	d.mu.Unlock()
-
-	var err error
-	if h3 != nil {
-		// quic-go closes every connection once the context of its Shutdown ends, before the cut
-		// has ended their requests.
-		err = h3.Shutdown(context.WithoutCancel(ctx))
-	}
-
-	// A handler serving a raw QUIC connection or a datagram flow ends when its peers do.
-	// Polling for that is all there is to wait on. The done case covers a teardown that
-	// started elsewhere. The socket stays open until the front stage.
-	tick := time.Tick(500 * time.Millisecond)
-poll:
-	for d.serving() {
-		select {
-		case <-tick:
-		case <-ctx.Done():
-			break poll
-		case <-d.done:
-			break poll
-		}
-	}
-	return err
-}
-
-// refuseNew is the start of the cut: the demultiplexer admits no new connection or flow, and its
-// terminating stacks close their listeners, refusing a connection in its handshake that quic-go
-// has not handed over. The unit stage ends what it already serves, and its socket waits for the
-// front stage.
-func (d *quicDemux) refuseNew() {
-	d.mu.Lock()
-	d.draining.Store(true)
-	d.closing.Store(true)
-	listeners := make([]*quic.EarlyListener, 0, len(d.intercepts))
-	for _, it := range d.intercepts {
-		listeners = append(listeners, it.listener)
-	}
-	// A connection still being placed has no quic-go connection to refuse it.
-	var placing []expiredConn
+	d.stopped.Store(true)
+	var unplaced []expiredConn
 	now := time.Now()
 	for _, flow := range d.flows {
 		for _, conn := range flow.conns {
 			if conn.state.sniffing() {
-				d.setStateLocked(conn, connRejected)
+				d.rejectConnLocked(conn)
 				conn.lastSeen = now
-				conn.pending, conn.pendingBytes = nil, 0
-				conn.sess = nil
-				conn.end()
-				placing = append(placing, expiredConn{client: flow.client, conn: conn})
+				unplaced = append(unplaced, expiredConn{client: flow.client, conn: conn})
 			}
 		}
 	}
-	h3 := d.h3
 	d.mu.Unlock()
-	for _, r := range placing {
+	for _, r := range unplaced {
 		d.sendRefusal(r.client, r.conn, quic.ConnectionRefused)
 	}
-	for _, ln := range listeners {
-		closeListener(ln)
-	}
-	if h3 != nil {
-		// The GOAWAY of every HTTP/3 connection, which the front stage then closes.
-		go func() { _ = h3.Shutdown(context.Background()) }()
-	}
 }
-
-// serving reports whether a connection or a datagram flow the demultiplexer took is still open.
-func (d *quicDemux) serving() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.raw) > 0 || len(d.accepted) > 0 || len(d.ending) > 0 {
-		return true
-	}
-	for _, flow := range d.flows {
-		if len(flow.udp) > 0 {
-			return true
-		}
-		for _, conn := range flow.conns {
-			if conn.state != connRejected {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (d *quicDemux) Close() error { d.close(); return nil }
 
 func (d *quicDemux) close() {
 	d.closeOnce.Do(func() {
+		d.stopAccepting()
 		close(d.done)
 		d.cancel()
 
 		d.mu.Lock()
-		// The read loop publishes with no lock held across its dials, so close must refuse a
-		// late publication the way a shutdown does.
-		d.draining.Store(true)
-		d.closing.Store(true)
-		var sockets []net.Conn
-		var tunnels []*connectUDPTunnel
+		var sessions []*Session
 		for key, flow := range d.flows {
 			if key.tunnel != nil {
-				tunnels = append(tunnels, key.tunnel)
+				sessions = append(sessions, key.tunnel.sess)
 			}
 			for _, u := range flow.udp {
-				sockets = append(sockets, u.endLocked()...)
+				sessions = append(sessions, u.sess)
 			}
 			for _, conn := range flow.conns {
-				conn.end()
+				if conn.sess != nil {
+					sessions = append(sessions, conn.sess)
+				}
 			}
 		}
-		conns := make([]*quic.Conn, 0, len(d.accepted))
-		for qc := range d.accepted {
-			conns = append(conns, qc)
-		}
-		replies := make([]net.PacketConn, 0, len(d.replySockets))
-		for _, sock := range d.replySockets {
-			replies = append(replies, sock)
-		}
-		intercepts := make([]*quicIntercept, 0, len(d.intercepts))
-		for _, it := range d.intercepts {
-			intercepts = append(intercepts, it)
-		}
-		clear(d.replySockets)
-		clear(d.intercepts)
-		clear(d.flows)
-		clear(d.raw)
-		clear(d.accepted)
-		d.sniffing = 0
-		d.udps = 0
 		d.mu.Unlock()
 
-		// The connections end first, the CONNECTION_CLOSE of those inside a tunnel queued before
-		// the tunnel ends, I3. Then the tunnels, then the stacks and the sockets that carry
-		// them. http3.Server.Close would wait for every handler, so every accepted connection is
-		// closed here.
-		var wg sync.WaitGroup
-		for _, s := range sockets {
-			wg.Go(func() { _ = s.Close() })
+		var closing sync.WaitGroup
+		for _, sess := range sessions {
+			closing.Go(func() { _ = sess.Close() })
 		}
-		for _, qc := range conns {
-			wg.Go(func() { _ = closeNoError(qc) })
-		}
-		wg.Wait()
-		for _, t := range tunnels {
-			wg.Go(t.close)
-		}
-		wg.Wait()
-		for _, it := range intercepts {
-			wg.Go(func() { d.closeIntercept(it) })
-		}
-		for _, s := range replies {
-			wg.Go(func() { _ = s.Close() })
-		}
-		wg.Wait()
+		closing.Wait()
 
+		d.mu.Lock()
+		stacks := slices.Collect(maps.Values(d.intercepts))
+		replies := slices.Collect(maps.Values(d.replySockets))
+		clear(d.intercepts)
+		clear(d.replySockets)
+		clear(d.flows)
+		d.mu.Unlock()
+		for _, it := range stacks {
+			closing.Go(func() { d.closeIntercept(it) })
+		}
+		closing.Wait()
+		for _, sock := range replies {
+			_ = sock.Close()
+		}
 		_ = d.pc.Close()
 		d.wg.Wait()
 	})

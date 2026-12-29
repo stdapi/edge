@@ -336,10 +336,10 @@ func TestGatedConn_CloseNotifyIsBounded(t *testing.T) {
 	writeUntilFull(socket)
 	start := time.Now()
 	_ = client.Close()
-	assert.Less(t, time.Since(start), 2*alertWriteTimeout, "the close_notify waited past T")
+	assert.Less(t, time.Since(start), 2*flushTimeout, "the close_notify waited past T")
 }
 
-func TestForward_CutCancelsTheDialsInProgress(t *testing.T) {
+func TestForward_CloseCancelsTheDialsInProgress(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	started, canceled := make(chan struct{}, 1), make(chan struct{})
@@ -370,7 +370,7 @@ func TestForward_CutCancelsTheDialsInProgress(t *testing.T) {
 	select {
 	case <-canceled:
 	default:
-		t.Fatal("the cut returned before a dial it canceled")
+		t.Fatal("Close returned before a dial it canceled")
 	}
 }
 
@@ -387,5 +387,5 @@ func TestForward_EvictedPoolIsEndedWithTheForwarder(t *testing.T) {
 	f.mu.Unlock()
 	require.False(t, listed)
 	require.Contains(t, f.retired[:], first, "the forwarder forgot a pool to which connections in flight return")
-	f.close()
+	f.close(time.Now())
 }

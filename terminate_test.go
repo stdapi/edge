@@ -200,9 +200,9 @@ func TestTerminate_SessionCloseEndsAStalledClient(t *testing.T) {
 
 			start := time.Now()
 			_ = sess.Close()
-			assert.Less(t, time.Since(start), alertWriteTimeout+alertWriteTimeout/2, "Close outlived its deadline")
+			assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2, "Close outlived its deadline")
 			assert.Eventually(t, func() bool { return len(slices.Collect(p.Sessions())) == 0 },
-				alertWriteTimeout, 10*time.Millisecond, "the session outlived its close")
+				flushTimeout, 10*time.Millisecond, "the session outlived its close")
 		})
 	}
 }
@@ -2570,7 +2570,7 @@ func TestTerminate_RefusalAfterTheHandshakeReadsUntilTheClientEnds(t *testing.T)
 	require.Equal(t, "FIN", peerEnd(raw, 2*time.Second), "the refusal closed the socket before the client ended")
 }
 
-func TestTerminate_DrainEndOfAFreshConnectionResetsNothing(t *testing.T) {
+func TestTerminate_ShutdownOfAFreshConnectionResetsNothing(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p := testProxyWithCA(t, ca)
@@ -2596,7 +2596,7 @@ func TestTerminate_DrainEndOfAFreshConnectionResetsNothing(t *testing.T) {
 	_, err = tc.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF, "close_notify expected")
 	// The client keeps its socket open past the discard bound of the proxy.
-	time.Sleep(2 * alertWriteTimeout)
+	time.Sleep(2 * flushTimeout)
 	_ = client.SetReadDeadline(time.Now().Add(time.Second))
 	_, err = client.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF, "the normal end of the connection was reset")

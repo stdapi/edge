@@ -149,62 +149,9 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-// connQueue is the listener of a server the proxy hands connections to, the front's accept
-// loop deciding which server serves each.
-type connQueue struct {
-	addr   net.Addr
-	conns  chan net.Conn
-	done   chan struct{}
-	once   sync.Once
-	closed atomic.Bool
-}
-
-func newConnQueue(addr net.Addr) *connQueue {
-	return &connQueue{addr: addr, conns: make(chan net.Conn), done: make(chan struct{})}
-}
-
-// push hands c to the server, and reports false once the queue is closed, the server shut
-// down.
-func (q *connQueue) push(c net.Conn) bool {
-	if q.closed.Load() {
-		return false
-	}
-	select {
-	case q.conns <- c:
-		return true
-	case <-q.done:
-		return false
-	}
-}
-
-func (q *connQueue) Accept() (net.Conn, error) {
-	select {
-	case c := <-q.conns:
-		return c, nil
-	case <-q.done:
-		return nil, net.ErrClosed
-	}
-}
-
-func (q *connQueue) Close() error {
-	q.once.Do(func() {
-		q.closed.Store(true)
-		close(q.done)
-	})
-	return nil
-}
-
-func (q *connQueue) Addr() net.Addr { return q.addr }
-
-// singleConnListener hands a single connection to a net.Listener consumer and then reports
-// that it is closed. It is how one already-accepted connection is served by http.Server,
-// which has no ServeConn.
 type singleConnListener struct {
-	conn net.Conn
-	addr net.Addr
-	// done releases the accept loop; connDone only closes with the connection itself. They
-	// are separate because a shutdown closes the listener while the connection may still be
-	// serving a request, and the two events must not be mistaken for one another.
+	conn     net.Conn
+	addr     net.Addr
 	done     chan struct{}
 	connDone chan struct{}
 	once     sync.Once
@@ -212,7 +159,6 @@ type singleConnListener struct {
 	taken    bool
 }
 
-// servedOf returns the servedConn of a connection accepted from a singleConnListener.
 func servedOf(c net.Conn) *servedConn {
 	if t, ok := c.(*tlsServedConn); ok {
 		return t.servedConn
@@ -226,10 +172,8 @@ func newSingleConnListener(c net.Conn, sess *Session, state *tls.ConnectionState
 		done:     make(chan struct{}),
 		connDone: make(chan struct{}),
 	}
-	// Closing the connection closes the listener, so the accept loop set up for it returns
-	// instead of blocking forever on a second Accept that will never be served.
 	sc := &servedConn{Conn: c, sess: sess, l: l}
-	sc.sessionCancel.sess.Store(sess)
+	sc.connEnd.sess.Store(sess)
 	l.conn = sc
 	if state != nil {
 		l.conn = &tlsServedConn{servedConn: sc, state: state}
@@ -253,13 +197,6 @@ func (l *singleConnListener) Accept() (net.Conn, error) {
 	return nil, net.ErrClosed
 }
 
-// isTaken reports whether a server accepted the connection.
-func (l *singleConnListener) isTaken() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.taken
-}
-
 func (l *singleConnListener) Close() error {
 	l.once.Do(func() { close(l.done) })
 	return nil
@@ -267,13 +204,6 @@ func (l *singleConnListener) Close() error {
 
 func (l *singleConnListener) Addr() net.Addr { return l.addr }
 
-// wait blocks until the served connection is closed. The transport under it belongs to the
-// caller of Serve and dies the moment that caller returns, while Serve itself returns as
-// soon as the listener closes, which a shutdown does with the connection still serving a
-// request. Waiting on the connection rather than on Serve is what lets that request finish.
-//
-// A connection Serve never accepted is not waited on: Serve refused it before taking it
-// over, so it never closes, and the caller still owns it.
 func (l *singleConnListener) wait() {
 	l.mu.Lock()
 	taken := l.taken
@@ -283,29 +213,17 @@ func (l *singleConnListener) wait() {
 	}
 }
 
-// servedConn is the connection handed to http.Server for an intercepted connection. It
-// carries the session so ConnContext can attach it to every request read off the
-// connection, and it closes its listener so the accept loop ends with it. Its sessionCancel
-// records how its reads and writes ended, the cause its session gets when the connection ends
-// it, and runs no cancel.
 type servedConn struct {
 	net.Conn
 	sess *Session
 	l    *singleConnListener
-	// begun runs at the first byte read, set while the drain may end the connection.
-	begun atomic.Pointer[func()]
-	sessionCancel
+	connEnd
 	once sync.Once
 }
 
 func (c *servedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	c.noteRead(err)
-	if n > 0 && c.begun.Load() != nil {
-		if f := c.begun.Swap(nil); f != nil {
-			(*f)()
-		}
-	}
 	return n, err
 }
 
@@ -319,7 +237,6 @@ func (c *servedConn) Write(b []byte) (int, error) {
 
 func (c *servedConn) Close() error {
 	if c.headerTimedOut() {
-		// The read header timeout is a failed cause, docs/lifecycle.md Timers.
 		c.Abort()
 		return nil
 	}
@@ -328,7 +245,6 @@ func (c *servedConn) Close() error {
 	return err
 }
 
-// CloseWrite forwards the half-close, which the embedded net.Conn does not promote.
 func (c *servedConn) CloseWrite() error { return closeWrite(c.Conn) }
 
 func (c *servedConn) Abort() {
@@ -338,17 +254,11 @@ func (c *servedConn) Abort() {
 
 func (c *servedConn) release() {
 	c.once.Do(func() {
-		if c.sess != nil && c.sess.p != nil {
-			// The requests read off the connection end with it.
-			c.sess.endRequests()
-		}
 		close(c.l.connDone)
 		_ = c.l.Close()
 	})
 }
 
-// tlsServedConn gives http.Server the handshake of a terminated TLS connection, so that ALPN
-// selects HTTP/2 or HTTP/1.1, RFC 7301 section 3.2.
 type tlsServedConn struct {
 	*servedConn
 	state *tls.ConnectionState
@@ -366,43 +276,13 @@ func servedConnOf(c net.Conn) *servedConn {
 	return nil
 }
 
-// sessionCancel fires the cancel of a session context once its connection closed. Every close
-// path in net/http and in this package funnels through Close, so one hook covers them all.
-type sessionCancel struct {
-	cancel context.CancelFunc
-	// sess is the session of the connection, set once the connection has one, while a cut may
-	// close the connection.
-	sess atomic.Pointer[Session]
-	// failure is the first error of a read the peer failed or of a write it refused.
-	failure atomic.Pointer[error]
-	// done is closed once the connection closed, made on first use under mu.
-	done   chan struct{}
-	mu     sync.Mutex
-	closed bool
-	// timedOut is set once a read of the connection timed out.
-	timedOut atomic.Bool
-	// ending is set once the normal end of the connection began, the timeouts of its read and
-	// discard then being no read header timeout.
-	ending atomic.Bool
-	// peer is how the peer ended the connection as a read or a failed write reported it,
-	// peerClean or peerFailed, zero before.
-	peer atomic.Uint32
-	// halfClosed is set once the connection half-closed, past which a failed write is no end
-	// of its peer.
+type connEnd struct {
+	sess       atomic.Pointer[Session]
+	failure    atomic.Pointer[error]
+	timedOut   atomic.Bool
+	ending     atomic.Bool
+	peer       atomic.Uint32
 	halfClosed atomic.Bool
-}
-
-// closedCh returns a channel closed once the connection closed.
-func (s *sessionCancel) closedCh() <-chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.done == nil {
-		s.done = make(chan struct{})
-		if s.closed {
-			close(s.done)
-		}
-	}
-	return s.done
 }
 
 const (
@@ -410,9 +290,7 @@ const (
 	peerFailed
 )
 
-// noteRead records how a read of the connection ended, before its normal end began, the read
-// and discard of that end deciding nothing.
-func (s *sessionCancel) noteRead(err error) {
+func (s *connEnd) noteRead(err error) {
 	if err == nil || s.ending.Load() {
 		return
 	}
@@ -426,18 +304,14 @@ func (s *sessionCancel) noteRead(err error) {
 	notePeerEnd(&s.peer, err)
 }
 
-// fail records err as the failure of the connection unless one came first.
-func (s *sessionCancel) fail(err error) {
+func (s *connEnd) fail(err error) {
 	if s.failure.Load() == nil {
 		e := err
 		s.failure.CompareAndSwap(nil, &e)
 	}
 }
 
-// noteWrite records a failed write as the failed end of the peer, as noteRead does a failed
-// read, unless the connection half-closed or its normal end began first. net/http ends a
-// connection at a failed write, before reading the frames still behind it.
-func (s *sessionCancel) noteWrite(err error) {
+func (s *connEnd) noteWrite(err error) {
 	if peerEndIn(err) == 0 || s.ending.Load() || s.halfClosed.Load() {
 		return
 	}
@@ -445,15 +319,12 @@ func (s *sessionCancel) noteWrite(err error) {
 	s.peer.CompareAndSwap(0, peerFailed)
 }
 
-// notePeerEnd records in peer the end of its peer a read error reports, once.
 func notePeerEnd(peer *atomic.Uint32, err error) {
 	if p := peerEndIn(err); p != 0 {
 		peer.CompareAndSwap(0, p)
 	}
 }
 
-// peerEndIn is the end of the peer the error of a read or a write reports, zero for a timer or a
-// close on this side.
 func peerEndIn(err error) uint32 {
 	switch {
 	case err == nil, isTimeout(err), errors.Is(err, net.ErrClosed):
@@ -464,9 +335,6 @@ func peerEndIn(err error) uint32 {
 	return peerFailed
 }
 
-// peerEndOf returns how the peer of c ended it, zero before. The socket of a front keeps the one
-// record of the layers over it, where a failed end a TLS layer reads replaces a clean one and any
-// other end counts only first. A TLS layer over no such socket keeps its own.
 func peerEndOf(c net.Conn) uint32 {
 	for range 8 {
 		if c == nil {
@@ -479,6 +347,8 @@ func peerEndOf(c net.Conn) uint32 {
 			}
 		case *cancelConn:
 			return w.peer.Load()
+		case cancelTLSConn:
+			return w.peer.Load()
 		case *boundedTLSConn:
 			return w.peer.Load()
 		}
@@ -487,9 +357,7 @@ func peerEndOf(c net.Conn) uint32 {
 	return 0
 }
 
-// causeOfEnd is the cause the close of the connection gives its session when no other cause
-// ended it first.
-func (s *sessionCancel) causeOfEnd() cause {
+func (s *connEnd) causeOfEnd() cause {
 	peer := s.peer.Load()
 	switch {
 	case s.headerTimedOut():
@@ -504,63 +372,28 @@ func (s *sessionCancel) causeOfEnd() cause {
 	return causeReturned
 }
 
-// headerTimedOut reports whether a read timed out before a request reached a handler, the read
-// header timeout of the first request, which gives the connection its failed end,
-// docs/lifecycle.md Timers. net/http also times out its own reads with a past deadline once a
-// request began.
-func (s *sessionCancel) headerTimedOut() bool {
+func (s *connEnd) headerTimedOut() bool {
 	if !s.timedOut.Load() || s.ending.Load() {
 		return false
 	}
-	// A session that a cause ended has its closer decide the form.
 	sess := s.sess.Load()
 	return sess == nil || !sess.requested.Load() && sess.end.first() == causeNone
 }
 
-func (s *sessionCancel) arm(cancel context.CancelFunc) {
-	s.mu.Lock()
-	closed := s.closed
-	if !closed {
-		s.cancel = cancel
-	}
-	s.mu.Unlock()
-	if closed {
-		cancel()
-	}
-}
-
-// fire starts the closer of the session once the connection closed, which ends the units on
-// the connection, I1 and I3, then cancels the session context, so the units the context ends
-// read the cause of their carrier. The closer closes the layers over this one, so it runs off
-// the Close in progress, the session registered until it ended.
-func (s *sessionCancel) fire() {
-	s.mu.Lock()
-	cancel := s.cancel
-	s.cancel = nil
-	if !s.closed && s.done != nil {
-		close(s.done)
-	}
-	s.closed = true
-	s.mu.Unlock()
-	if sess := s.sess.Load(); sess != nil && sess.p != nil && sess.end.first() == causeNone {
-		c := s.causeOfEnd()
-		go func() {
-			_ = sess.endBy(c, time.Now().Add(alertWriteTimeout))
-			if cancel != nil {
-				cancel()
-			}
-		}()
-		return
-	}
-	if cancel != nil {
-		cancel()
+func (s *connEnd) closed() {
+	sess := s.sess.Load()
+	switch {
+	case sess == nil:
+	case sess.end.first() != causeNone:
+		sess.cancel()
+	default:
+		go func() { _ = sess.endBy(s.causeOfEnd(), time.Now().Add(flushTimeout)) }()
 	}
 }
 
-// cancelConn is a connection of a plaintext front. Its Close ends its session context.
 type cancelConn struct {
 	net.Conn
-	sessionCancel
+	connEnd
 }
 
 func (c *cancelConn) Read(b []byte) (int, error) {
@@ -582,7 +415,7 @@ func (c *cancelConn) Close() error {
 		lingerZero(c.Conn)
 	}
 	err := c.Conn.Close()
-	c.fire()
+	c.closed()
 	return err
 }
 
@@ -591,7 +424,6 @@ func (c *cancelConn) Abort() {
 	_ = c.Close()
 }
 
-// CloseWrite forwards the half-close, which the embedded net.Conn does not promote.
 func (c *cancelConn) CloseWrite() error {
 	c.halfClosed.Store(true)
 	if cw, ok := c.Conn.(closeWriter); ok {
@@ -600,8 +432,6 @@ func (c *cancelConn) CloseWrite() error {
 	return c.Close()
 }
 
-// cancelListener wraps the front listeners so each accepted connection can carry the
-// cancel of its session context.
 type cancelListener struct {
 	net.Listener
 }
@@ -611,23 +441,35 @@ func (l cancelListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// net/http serves as TLS any connection with a ConnectionState method.
 	if tc, ok := c.(*tls.Conn); ok {
 		return &boundedTLSConn{Conn: tc, done: make(chan struct{})}, nil
 	}
-	if _, ok := c.(interface{ ConnectionState() tls.ConnectionState }); ok {
-		return c, nil
+	if _, ok := c.(connectionStater); ok {
+		return cancelTLSConn{&cancelConn{Conn: c}}, nil
 	}
 	return &cancelConn{Conn: c}, nil
 }
 
+type cancelTLSConn struct{ *cancelConn }
+
+func (c cancelTLSConn) ConnectionState() tls.ConnectionState {
+	return c.Conn.(connectionStater).ConnectionState()
+}
+
+func (c cancelTLSConn) HandshakeContext(ctx context.Context) error {
+	if h, ok := c.Conn.(interface{ HandshakeContext(context.Context) error }); ok {
+		return h.HandshakeContext(ctx)
+	}
+	return nil
+}
+
 // boundedTLSConn bounds the close of a TLS connection the caller's listener established, as
 // tlsConn does for the connections the proxy creates: its close_notify is written within
-// alertWriteTimeout, none after a failed write, and a later Close returns once the first ended.
+// flushTimeout, none after a failed write, and a later Close returns once the first ended.
 type boundedTLSConn struct {
 	*tls.Conn
 	done chan struct{}
-	sessionCancel
+	connEnd
 	once   sync.Once
 	failed atomic.Bool
 	// noNotify is set once the connection half-closed with a FIN and no close_notify, which its
@@ -664,7 +506,7 @@ func (c *boundedTLSConn) Close() error {
 		c.bounded(c.Conn.Close)
 	})
 	<-c.done
-	c.fire()
+	c.closed()
 	return nil
 }
 
@@ -680,9 +522,9 @@ func (c *boundedTLSConn) CloseWrite() error {
 }
 
 // bounded runs a close that writes a close_notify, and resets the socket instead after a
-// failed write or once alertWriteTimeout has passed.
+// failed write or once flushTimeout has passed.
 func (c *boundedTLSConn) bounded(close func() error) {
-	c.boundedBy(time.Now().Add(alertWriteTimeout), close)
+	c.boundedBy(time.Now().Add(flushTimeout), close)
 }
 
 // boundedBy is bounded ending at deadline.
@@ -934,14 +776,10 @@ func (s *h2Stream) takeLocked() (*http3.Stream, error) {
 	return s.str, nil
 }
 
-// stop refuses every later write and reports whether the stream was open. With reset, or when a
-// write is in flight, it resets an HTTP/2 stream. The caller holds cmu.
 func (s *h2Stream) stop(reset bool) bool {
 	if s.closed.Swap(true) {
 		return false
 	}
-	// A deadline in the past resets the stream at once. The write in flight returns only once
-	// the reset is written to the connection, which a client that stopped reading delays.
 	if reset || !s.wmu.TryLock() {
 		_ = http.NewResponseController(s.w).SetWriteDeadline(time.Now())
 		return true
@@ -950,14 +788,11 @@ func (s *h2Stream) stop(reset bool) bool {
 	return true
 }
 
-// Abort closes the stream and resets it, an HTTP/3 stream with H3_CONNECT_ERROR and an HTTP/2
-// stream with INTERNAL_ERROR.
 func (s *h2Stream) Abort() {
 	if s.h3 != nil {
 		s.reset(http3.ErrCodeConnectError)
 		return
 	}
-	// A stream already closed is reset by its handler on return.
 	s.aborted.Store(true)
 	s.cmu.Lock()
 	defer s.cmu.Unlock()
@@ -967,44 +802,23 @@ func (s *h2Stream) Abort() {
 	_ = s.body.Close()
 }
 
-// streamCut ends a CONNECT stream with a reset, and the context of its session, when
-// [Session.Close] or a shutdown cut closes it. A clean end would read as the origin closing the
-// connection, RFC 9113 section 8.5.
-type streamCut struct {
-	s      *h2Stream
-	cancel context.CancelFunc
-	// sess is the session of the stream, nil for none.
-	sess *Session
-}
+type connectStreamCloser struct{ s *h2Stream }
 
-func (c *streamCut) Close() error {
-	if c.sess != nil && c.sess.end.first() != causeNone {
-		// The closer of the session decided the forms of the stream, which ends as its handler
-		// returns, I1.
-		c.cancel()
-		return nil
-	}
-	return c.endBy(causeCut, time.Now())
-}
-
-func (c *streamCut) endBy(cs cause, _ time.Time) error {
-	if formOf(byteStream, cs, false) == formNormal {
+func (c connectStreamCloser) endBy(cs cause, _ time.Time) error {
+	if formOf(byteStream, cs) == formNormal {
 		_ = c.s.Close()
 	} else {
 		c.s.Abort()
 	}
-	c.cancel()
 	return nil
 }
 
-// reset resets both directions of an HTTP/3 stream with code, before its response header too.
 func (s *h2Stream) reset(code http3.ErrCode) {
 	s.cmu.Lock()
 	defer s.cmu.Unlock()
 	if s.finished {
 		return
 	}
-	// The take waits for the write lock, so stop first ends any write in flight.
 	s.stop(false)
 	s.wmu.Lock()
 	if s.str == nil {
@@ -1016,8 +830,6 @@ func (s *h2Stream) reset(code http3.ErrCode) {
 	str.CancelRead(quic.StreamErrorCode(code))
 }
 
-// finish closes the stream before its handler returns. The response writer is invalid past that
-// return, and every later call on the stream leaves it alone.
 func (s *h2Stream) finish() {
 	s.cmu.Lock()
 	s.finished = true
@@ -1025,14 +837,11 @@ func (s *h2Stream) finish() {
 		_ = s.endReads()
 	}
 	s.cmu.Unlock()
-	// A timer still armed would keep the stream reachable until its deadline.
 	s.dmu.Lock()
 	if s.wtimer != nil {
 		s.wtimer.Stop()
 	}
 	s.dmu.Unlock()
-	// The lock waits for the write in flight. quic-go leaves a stream it handed over alone as
-	// the handler returns.
 	s.wmu.Lock()
 	if s.str != nil && !s.sent {
 		s.sent = true
@@ -1291,15 +1100,15 @@ func (emptyAddr) String() string  { return "peek" }
 func getCopyBuf() []byte  { return copyBufPool.Get().(*[copyBufSize]byte)[:] }
 func putCopyBuf(b []byte) { copyBufPool.Put((*[copyBufSize]byte)(b[:copyBufSize])) }
 
-// cancelConnOf finds the wrapper under a connection, reaching through the TLS layer
-// [Proxy.ServeTLS] adds and the schemeConn over it.
-func cancelConnOf(c net.Conn) *sessionCancel {
+func cancelConnOf(c net.Conn) *connEnd {
 	for {
 		switch cc := c.(type) {
 		case *cancelConn:
-			return &cc.sessionCancel
+			return &cc.connEnd
+		case cancelTLSConn:
+			return &cc.connEnd
 		case *boundedTLSConn:
-			return &cc.sessionCancel
+			return &cc.connEnd
 		case interface{ NetConn() net.Conn }:
 			c = cc.NetConn()
 		default:
@@ -1357,19 +1166,15 @@ func endCopy(src, dst net.Conn, err error) {
 		}
 		halfClose(dst)
 	case errors.As(err, new(writeError)):
-		// What src was sent before still reaches it, I2.
+		// What src was sent before still reaches it.
 		abortAfterFlush(src)
 	default:
 		abortAfterFlush(dst)
 	}
 }
 
-// abortAfterFlush gives c its failed end once the bytes written to it have left its socket,
-// waiting at most alertWriteTimeout. A reset discards the bytes still queued on the socket.
-func abortAfterFlush(c net.Conn) { abortBy(c, time.Now().Add(alertWriteTimeout)) }
+func abortAfterFlush(c net.Conn) { abortBy(c, time.Now().Add(flushTimeout)) }
 
-// abortBy is the failed end of TCP: a reset once the peer acknowledged what was written to c,
-// waiting at most until deadline, docs/lifecycle.md End forms.
 func abortBy(c net.Conn, deadline time.Time) {
 	if sock := socketOf(c); sock != nil {
 		for time.Now().Before(deadline) {
@@ -1409,6 +1214,8 @@ func inner(c net.Conn) net.Conn {
 		return w.Conn
 	case *cancelConn:
 		return w.Conn
+	case cancelTLSConn:
+		return w.Conn
 	case transparentConn:
 		return w.Conn
 	case *shapedConn:
@@ -1417,7 +1224,7 @@ func inner(c net.Conn) net.Conn {
 		return w.Conn
 	case *gatedConn:
 		return w.Conn
-	case normalEnd:
+	case httpCloser:
 		return w.Conn
 	case tlsSchemeConn:
 		return w.Conn
@@ -1455,8 +1262,6 @@ func boundedTLSOf(c net.Conn) *boundedTLSConn {
 	return nil
 }
 
-// finWithoutNotify half-closes c with a FIN alone, and a TLS connection under it closes later
-// with no close_notify.
 func finWithoutNotify(c net.Conn) {
 	if b := boundedTLSOf(c); b != nil {
 		b.noNotify.Store(true)
@@ -1472,19 +1277,15 @@ func finWithoutNotify(c net.Conn) {
 	halfClose(t.socket.Conn)
 }
 
-// aborter is implemented by connections that can end so their peer reads a failure, a reset
-// TCP connection or a reset stream.
 type aborter interface {
 	Abort()
 }
 
-// abort ends c so its peer reads a failure where a close reads a clean end.
 func abort(c net.Conn) {
 	switch c := c.(type) {
 	case aborter:
 		c.Abort()
 	case *tls.Conn:
-		// Closing the TLS layer sends close_notify, which reads as a clean end.
 		abort(c.NetConn())
 	case *net.TCPConn:
 		_ = c.SetLinger(0)
@@ -1538,6 +1339,8 @@ func frontPeerOf(c net.Conn) *atomic.Uint32 {
 			return nil
 		case *cancelConn:
 			return &w.peer
+		case cancelTLSConn:
+			return &w.peer
 		case *boundedTLSConn:
 			return &w.peer
 		}
@@ -1558,16 +1361,10 @@ func tlsClient(c net.Conn, cfg *tls.Config) *tlsConn {
 	return tc
 }
 
-// The first Close or CloseWrite also bounds a write already blocked, such as an alert of the
-// reader, which crypto/tls sends under the lock the close_notify waits for. A later Close
-// returns once the first has ended, so a caller closing the socket under it next cannot cut
-// the close_notify.
 func (c *tlsConn) Close() error {
 	err := net.ErrClosed
 	c.once.Do(func() {
 		if sc := cancelConnOf(c.socket.Conn); sc != nil && sc.headerTimedOut() {
-			// The read header timeout is the failed end, no close_notify, docs/lifecycle.md
-			// Timers, and the close of the socket resets it.
 			err = c.socket.Close()
 			return
 		}
@@ -1583,9 +1380,6 @@ func (c *tlsConn) Close() error {
 	return err
 }
 
-// CloseWrite half-closes the connection, its close_notify then the half-close of its socket.
-// TLS 1.2 has no half-close, a peer closes on a close_notify, RFC 5246 section 7.2.1, so there
-// the half-close waits for Close.
 func (c *tlsConn) CloseWrite() error {
 	if c.ConnectionState().Version < tls.VersionTLS13 {
 		return nil
@@ -1594,7 +1388,6 @@ func (c *tlsConn) CloseWrite() error {
 		return err
 	}
 	if s := h2StreamOf(c.socket.Conn); s != nil && !s.http3() {
-		// The close_notify is the half-close, which the HTTP/2 stream cannot send.
 		return nil
 	}
 	return closeWrite(c.socket.Conn)
@@ -1611,7 +1404,6 @@ func h2StreamOf(c net.Conn) *h2Stream {
 	return nil
 }
 
-// closeNotify writes the close_notify of the connection.
 func (c *tlsConn) closeNotify() error {
 	if !c.socket.closing.Swap(true) {
 		_ = c.socket.SetWriteDeadline(time.Time{})
@@ -1626,15 +1418,10 @@ func (c *tlsConn) NetConn() net.Conn { return c.socket.Conn }
 type tlsSocket struct {
 	net.Conn
 	closing atomic.Bool
-	// failed is set once a write failed, past which no close_notify goes out, and cut once one
-	// left a record cut short, which only a reset may follow.
-	failed atomic.Bool
-	cut    atomic.Bool
-	// eof is set once a read reached the end of the socket.
-	eof atomic.Bool
-	// limit caps the write deadlines of a close in nanoseconds since the epoch, zero for T from
-	// each of them.
-	limit atomic.Int64
+	failed  atomic.Bool
+	cut     atomic.Bool
+	eof     atomic.Bool
+	limit   atomic.Int64
 }
 
 func (s *tlsSocket) Read(b []byte) (int, error) {
@@ -1645,7 +1432,6 @@ func (s *tlsSocket) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// Close resets the socket after a write that left a record cut short, a close_notify included.
 func (s *tlsSocket) Close() error {
 	if s.cut.Load() {
 		abort(s.Conn)
@@ -1665,12 +1451,10 @@ func (s *tlsSocket) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// SetWriteDeadline caps every write deadline at alertWriteTimeout once a close has begun. After
-// a failed write the deadline expires at once, as the peer could not decrypt a later record.
 func (s *tlsSocket) SetWriteDeadline(t time.Time) error {
 	if s.closing.Load() {
 		now := time.Now()
-		bound := now.Add(alertWriteTimeout)
+		bound := now.Add(flushTimeout)
 		if limit := s.limit.Load(); limit != 0 && limit < bound.UnixNano() {
 			bound = time.Unix(0, limit)
 		}
@@ -1715,23 +1499,15 @@ func lingerZero(c net.Conn) {
 	}
 }
 
-// closeNormally gives c the normal end of its transport within alertWriteTimeout: a
-// close_notify under TLS, then a FIN, what the peer still sends read and discarded until its
-// own FIN, and the close.
-func closeNormally(c net.Conn) { closeNormallyBy(c, time.Now().Add(alertWriteTimeout)) }
+func closeNormally(c net.Conn) { closeNormallyBy(c, time.Now().Add(flushTimeout)) }
 
-// closeNormallyBy is closeNormally ending at deadline.
 func closeNormallyBy(c net.Conn, deadline time.Time) {
 	if sock, t, half := beginNormalEnd(c, deadline); sock != nil {
 		finishNormalEnd(sock, t, half, deadline)
 	}
 }
 
-// beginNormalEnd writes the normal end of c, its close_notify then its FIN, and returns the
-// connection the end reads and closes next, with the timer that closes it at deadline and
-// whether its FIN went out. It returns nil once it gave c the failed end of TLS instead.
 func beginNormalEnd(c net.Conn, deadline time.Time) (net.Conn, *time.Timer, bool) {
-	// The timeouts of the reads and of the discard below are no read header timeout.
 	w := c
 	for range 8 {
 		if w == nil {
@@ -1746,8 +1522,6 @@ func beginNormalEnd(c net.Conn, deadline time.Time) (net.Conn, *time.Timer, bool
 		}
 		w = inner(w)
 	}
-	// A peek buffer and the frame parser of a schemeConn keep state their own reader may be
-	// using, so the end goes to what they wrap, the layers below ending in their own order.
 	for range 4 {
 		switch w := c.(type) {
 		case *peekConn:
@@ -1769,22 +1543,16 @@ func beginNormalEnd(c net.Conn, deadline time.Time) (net.Conn, *time.Timer, bool
 			_ = tc.closeNotify()
 		}
 		if tc.socket.cut.Load() {
-			// A record cut short, the failed end of TLS.
 			abort(tc.socket.Conn)
 			return nil, nil, false
 		}
 		c = tc.NetConn()
 	case *boundedTLSConn:
-		// Whatever the version, the close_notify of a normal end, which resets the socket
-		// after a failed write, and none after a FIN with no close_notify.
 		if !tc.noNotify.Load() {
 			tc.boundedBy(deadline, tc.Conn.CloseWrite)
 		}
 		c = tc.NetConn()
 	default:
-		// A wrapper that keeps its own Close still has its close_notify go first, on TLS 1.2
-		// too, under the same deadline, and its FIN goes on the socket, which the half-close of
-		// TLS 1.2 leaves open.
 		if bc := boundedTLSOf(c); bc != nil {
 			if !bc.noNotify.Load() {
 				bc.boundedBy(deadline, bc.Conn.CloseWrite)
@@ -1805,21 +1573,15 @@ func beginNormalEnd(c net.Conn, deadline time.Time) (net.Conn, *time.Timer, bool
 	return finWith(c, c, deadline)
 }
 
-// finWith writes the FIN of c on sock, the socket under it or c itself, and returns c with the
-// timer that closes it at deadline and whether the FIN went out.
 func finWith(c, sock net.Conn, deadline time.Time) (net.Conn, *time.Timer, bool) {
 	cw, ok := sock.(closeWriter)
 	if !ok {
 		return c, nil, false
 	}
-	// The close at the deadline also ends a half-close stuck behind a write, and a read with a
-	// deadline that does nothing.
 	t := time.AfterFunc(time.Until(deadline), func() { _ = c.Close() })
 	return c, t, cw.CloseWrite() == nil
 }
 
-// finishNormalEnd ends what beginNormalEnd began on c: what the peer still sends read and
-// discarded until its own FIN when the FIN of c went out, then the close.
 func finishNormalEnd(c net.Conn, t *time.Timer, half bool, deadline time.Time) {
 	if half {
 		_ = c.SetReadDeadline(deadline)
@@ -1831,7 +1593,6 @@ func finishNormalEnd(c net.Conn, t *time.Timer, half bool, deadline time.Time) {
 	_ = c.Close()
 }
 
-// closeWrite ends the write direction of c, or closes it when it cannot half-close.
 func closeWrite(c net.Conn) error {
 	if cw, ok := c.(closeWriter); ok {
 		return cw.CloseWrite()
@@ -1859,28 +1620,10 @@ func temporaryAccept(err error) bool {
 	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED)
 }
 
-// normalEnd closes its connection with the normal end of its transport.
-type normalEnd struct{ net.Conn }
+type httpCloser struct{ net.Conn }
 
-func (c normalEnd) Close() error { return c.closeBy(time.Now().Add(alertWriteTimeout)) }
-
-func (c normalEnd) closeBy(deadline time.Time) error { return c.endBy(causeClosed, deadline) }
-
-func (c normalEnd) endBy(cs cause, deadline time.Time) error {
-	if formOf(framed, cs, false) == formFailed {
-		abortBy(c.Conn, deadline)
-		_ = c.Conn.Close()
-		return nil
-	}
-	if sc := cancelConnOf(c.Conn); cs == causeCut && sc != nil && sc.sess.Load() != nil && sc.sess.Load().Protocol() == HTTP2 {
-		// The cut gave the connection its GOAWAY, and net/http writes the end of each stream
-		// and the GOAWAY from its own goroutines, then closes the connection once its streams
-		// ended. The normal end under it waits for that close, within the deadline.
-		waitUntil(sc.closedCh(), deadline)
-	}
-	closeNormallyBy(c.Conn, deadline)
-	// The wrappers closeNormally went under have their own Close, the cancel of a session
-	// context among them.
-	_ = c.Conn.Close()
+func (c httpCloser) endBy(cs cause, deadline time.Time) error {
+	endConn(c.Conn, framed, cs, deadline)
+	_ = c.Close()
 	return nil
 }

@@ -155,10 +155,10 @@ func (c *TCPCtx) serverName() string {
 // returns.
 func (c *TCPCtx) DialTo(ctx context.Context, addr string) (net.Conn, error) {
 	if c.ctx.Err() != nil {
-		// A dial after the end of the session opens nothing, I1.
+		// A dial after the end of the session opens nothing.
 		return nil, net.ErrClosed
 	}
-	// The closer of the session cancels a dial in progress, whatever ctx, I1.
+	// The closer of the session cancels a dial in progress, whatever ctx.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -212,7 +212,7 @@ func (c *TCPCtx) upgradeTLS(ctx context.Context, conn net.Conn, addr, serverName
 	}
 	tc := tlsClient(conn, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
-		// A failed TLS layer gives what is under it its failed end, I2.
+		// A failed TLS layer gives what is under it its failed end.
 		abort(conn)
 		return nil, fmt.Errorf("tls handshake with %s: %w", addr, err)
 	}
@@ -302,7 +302,7 @@ func (c *TCPCtx) StartTLS() error {
 }
 
 // refuseTLS sends the client a fatal alert and returns err. The connection stays the
-// handler's, and the end after the handler returns drains it as lingerClose does.
+// handler's, and the end after the handler returns closes it as lingerClose does.
 func (c *TCPCtx) refuseTLS(conn net.Conn, alert byte, err error) error {
 	if writeAlert(conn, alert) == nil {
 		c.alerted = true
@@ -331,8 +331,6 @@ func (s *heldConn) CloseWrite() error { return closeWrite(s.Conn) }
 
 func (s *heldConn) Abort() { abort(s.Conn) }
 
-// keep records a leg the handler opened, in *slot or among the extra legs when slot is nil, and
-// ends it with an error once the closer has run.
 func (c *TCPCtx) keep(conn net.Conn, slot *net.Conn) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -355,8 +353,6 @@ func (c *TCPCtx) swap(slot *net.Conn, conn net.Conn) {
 	c.mu.Unlock()
 }
 
-// legs ends the use of every leg and returns them, the client first, and whether their normal
-// end had begun. normal begins it.
 func (c *TCPCtx) legs(normal bool) ([]net.Conn, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -371,44 +367,31 @@ func (c *TCPCtx) legs(normal bool) ([]net.Conn, bool) {
 	return append(legs, c.extra...), ending
 }
 
-// end runs the closer of the session once the handler returned err, I1. A client leg that got
-// a TLS alert ends first with the normal end of TCP, the alert being an answer, I2.
 func (c *TCPCtx) end(err error) {
 	c.lingerAfterAlert()
 	cs := causeReturned
 	if err != nil {
 		cs = causeHandlerErr
 	}
-	_ = c.sess.endBy(cs, time.Now().Add(alertWriteTimeout))
+	_ = c.sess.endBy(cs, time.Now().Add(flushTimeout))
 }
 
 var errNoHandler = errors.New("edge: TCP entry with no handler")
 
-// tcpCloser is the closer of a session a TCP handler serves, which gives every leg the form of
-// a byte stream.
 type tcpCloser TCPCtx
 
 func (t *tcpCloser) endBy(c cause, deadline time.Time) error {
-	if formOf(byteStream, c, false) == formNormal {
-		legs, _ := (*TCPCtx)(t).legs(true)
-		var wg sync.WaitGroup
-		for _, l := range legs {
-			wg.Go(func() { closeNormallyBy(l, deadline) })
-		}
-		wg.Wait()
-		return nil
-	}
-	legs, ending := (*TCPCtx)(t).legs(false)
-	var wg sync.WaitGroup
-	for _, l := range legs {
-		if ending {
-			// The normal end has begun, and the close completes it.
-			_ = l.Close()
+	normal := formOf(byteStream, c) == formNormal
+	legs, ending := (*TCPCtx)(t).legs(normal)
+	var closing sync.WaitGroup
+	for _, leg := range legs {
+		if ending && !normal {
+			_ = leg.Close()
 			continue
 		}
-		wg.Go(func() { abortBy(l, deadline) })
+		closing.Go(func() { endConn(leg, byteStream, c, deadline) })
 	}
-	wg.Wait()
+	closing.Wait()
 	return nil
 }
 

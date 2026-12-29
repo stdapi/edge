@@ -144,7 +144,7 @@ func newUpstreamDialer(t *Transport) *upstreamDialer {
 // closed. Every connection the proxy opens upstream starts here.
 //
 // The dialer keeps every socket it opened until the socket closes, and refuses a dial once it
-// is closed, in the pool stage of the cut.
+// is closed.
 func (u *upstreamDialer) dialRaw(ctx context.Context, network, addr string) (net.Conn, error) {
 	u.mu.Lock()
 	closed := u.closed
@@ -184,14 +184,10 @@ func (u *upstreamDialer) dialRaw(ctx context.Context, network, addr string) (net
 	return tc, nil
 }
 
-// close ends what the dialer opened, the read past the end of a chained HTTP/2 connection
-// ending by deadline, I4.
 func (u *upstreamDialer) close(deadline time.Time) {
 	u.mu.Lock()
 	u.closed = true
 	u.mu.Unlock()
-	// The dials canceled before return before the sockets they opened are ended. A DialContext
-	// that ignores its context returns past deadline.
 	if zero := u.dialing.zeroed(); zero != nil {
 		waitUntil(zero, deadline)
 	}
@@ -204,9 +200,6 @@ func (u *upstreamDialer) close(deadline time.Time) {
 		proxies[cc.qc] = struct{}{}
 	}
 
-	// What the pools did not end as idle has a request in flight, or belongs to a pool evicted
-	// before the last maxPools the forwarder keeps: its failed end, from the top down, so a
-	// QUIC connection on a chained exit ends before the proxy connection under it, I3.
 	u.liveMu.Lock()
 	quics := make([]*quic.Conn, 0, len(u.quics))
 	for qc := range u.quics {
@@ -221,7 +214,6 @@ func (u *upstreamDialer) close(deadline time.Time) {
 	}
 	wg.Wait()
 
-	// Then the proxy connections together, then the socket under the HTTP/3 ones.
 	for _, cc := range conns {
 		wg.Go(func() { _ = cc.CloseWithError(h3NoError, "") })
 	}
@@ -369,7 +361,7 @@ func (u *upstreamDialer) quicOn(ctx context.Context, sock net.Conn, addr string,
 	context.AfterFunc(conn.Context(), func() {
 		// The socket goes first, so the read loop the transport waits on ends whatever the
 		// socket does with a read deadline. A chained exit under it gets the form of the end
-		// of the connection, I2, and the connection stays the dialer's until the exit ended.
+		// of the connection, and the connection stays the dialer's until the exit ended.
 		if quicCleanEnd(context.Cause(conn.Context())) {
 			closeLegBy(sock, leg.by())
 		} else {
@@ -410,18 +402,14 @@ func isExit(sock net.Conn) bool {
 	return ok
 }
 
-// by is the deadline of the end of the socket, T from now when no closer set one.
 func (l *quicLeg) by() time.Time {
 	if n := l.deadline.Load(); n != 0 {
 		return time.Unix(0, n)
 	}
-	return time.Now().Add(alertWriteTimeout)
+	return time.Now().Add(flushTimeout)
 }
 
-// arm bounds the end of the leg by deadline: a write to the exit returns then, and an exit
-// still ending gets its failed end, I4.
 func (l *quicLeg) arm(deadline time.Time) {
-	// Under the lock, two closers that arm at once leave the earlier deadline.
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := deadline.UnixNano()
@@ -431,7 +419,6 @@ func (l *quicLeg) arm(deadline time.Time) {
 	by := l.by()
 	_ = l.sock.SetWriteDeadline(by)
 	if l.timer != nil {
-		// An earlier deadline of a second closer moves the end earlier, I4.
 		l.timer.Reset(time.Until(by))
 		return
 	}
@@ -444,9 +431,6 @@ func (l *quicLeg) arm(deadline time.Time) {
 	})
 }
 
-// closeQUIC closes qc with code by deadline. On a chained exit quic-go writes the
-// CONNECTION_CLOSE through writes the next proxy may keep blocked, so the close runs on its own and the
-// call returns once the exit ended or at deadline, I4.
 func closeQUIC(qc *quic.Conn, code quic.ApplicationErrorCode, deadline time.Time) error {
 	v, ok := quicLegs.Load(qc)
 	if !ok {
@@ -459,8 +443,6 @@ func closeQUIC(qc *quic.Conn, code quic.ApplicationErrorCode, deadline time.Time
 	return nil
 }
 
-// armExits bounds by deadline the end of every QUIC connection the dialer opened on a chained
-// exit, for the closes quic-go's transports run themselves.
 func (u *upstreamDialer) armExits(deadline time.Time) {
 	u.liveMu.Lock()
 	legs := make([]*quicLeg, 0, len(u.quics))
@@ -1016,7 +998,7 @@ func openTunnelOn(ctx context.Context, cc *http3.ClientConn, proxy *url.URL, hos
 	}
 	pipe := newDatagramPipe(str, false)
 	pipe.run(func(failed bool) {
-		// The next proxy's end of the stream reaches it in the same form, I2.
+		// The next proxy's end of the stream reaches it in the same form.
 		if failed {
 			pipe.fail()
 			return
@@ -1306,7 +1288,7 @@ func (u *upstreamDialer) runDial(ctx context.Context, proxy *url.URL, key string
 	defer u.mu.Unlock()
 	delete(u.h3Dialing, key)
 	if call.err == nil && u.closed {
-		// A leg a dial opens after the dialer ended gets its failed end, I1.
+		// A leg a dial opens after the dialer ended gets its failed end.
 		_ = closeFailed(call.cc.qc)
 		call.cc, call.err = nil, net.ErrClosed
 	}
@@ -1435,7 +1417,6 @@ func (c *h3StreamConn) Close() error {
 		return nil
 	}
 	if !c.wmu.TryLock() {
-		// A write blocked on flow control only returns on a reset, the failed end of the stream.
 		c.str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeConnectError))
 		c.str.CancelRead(quic.StreamErrorCode(http3.ErrCodeConnectError))
 		return nil
@@ -1446,7 +1427,6 @@ func (c *h3StreamConn) Close() error {
 	return nil
 }
 
-// Abort resets both directions with H3_CONNECT_ERROR, RFC 9114 section 4.4.
 func (c *h3StreamConn) Abort() {
 	if c.closed.Swap(true) {
 		return
@@ -1518,22 +1498,17 @@ func (c *connectUDPConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// Close returns at once, as the Close of a socket does, and the pipe ends within
-// alertWriteTimeout. A closer ends the exit with closeBy or Abort.
 func (c *connectUDPConn) Close() error {
 	c.closeOnce.Do(func() { go func() { _ = c.pipe.close() }() })
 	return nil
 }
 
-// closeBy ends the exit by deadline before it returns, as the closer of the flow ends its legs,
-// I1.
 func (c *connectUDPConn) closeBy(deadline time.Time) error {
 	var err error
 	c.closeOnce.Do(func() { err = c.pipe.closeBy(deadline) })
 	return err
 }
 
-// Abort gives the exit its failed end at once.
 func (c *connectUDPConn) Abort() { c.closeOnce.Do(c.pipe.fail) }
 
 func (c *connectUDPConn) LocalAddr() net.Addr                { return emptyAddr{} }

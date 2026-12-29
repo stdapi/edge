@@ -557,7 +557,7 @@ func TestSession_AdmitAfterChange(t *testing.T) {
 			admitted := decide()
 			require.NoError(t, p.srv.admitSession(admitted, nil))
 			require.Len(t, slices.Collect(p.Sessions()), 1)
-			p.srv.untrackSession(admitted)
+			require.NoError(t, admitted.Close())
 
 			late := decide()
 			tc.change(t, p)
@@ -908,7 +908,7 @@ func TestSession_AdmissionRefusedOnceEnded(t *testing.T) {
 	}
 }
 
-func TestSession_EndsAtTheCutWithoutWaitingForItsHandler(t *testing.T) {
+func TestSession_EndsAtTheCloseWithoutWaitingForItsHandler(t *testing.T) {
 	fronts := []struct {
 		name string
 		open func(t *testing.T, h TCP) *Proxy
@@ -956,16 +956,16 @@ func TestSession_EndsAtTheCutWithoutWaitingForItsHandler(t *testing.T) {
 			return p
 		}},
 	}
-	cuts := []struct {
-		name string
-		cut  func(p *Proxy, sess *Session) error
+	closes := []struct {
+		name  string
+		close func(p *Proxy, sess *Session) error
 	}{
 		{"SessionClose", func(_ *Proxy, sess *Session) error { return sess.Close() }},
 		{"ProxyClose", func(p *Proxy, _ *Session) error { return p.Close() }},
 	}
 	for _, front := range fronts {
-		for _, cut := range cuts {
-			t.Run(front.name+"/"+cut.name, func(t *testing.T) {
+		for _, closing := range closes {
+			t.Run(front.name+"/"+closing.name, func(t *testing.T) {
 				started, release := make(chan struct{}), make(chan struct{})
 				p := front.open(t, parkedStream(started, release))
 				t.Cleanup(func() { close(release) })
@@ -973,12 +973,12 @@ func TestSession_EndsAtTheCutWithoutWaitingForItsHandler(t *testing.T) {
 				sess := waitForSessions(t, p, 1)[0]
 
 				done := make(chan error, 1)
-				go func() { done <- cut.cut(p, sess) }()
+				go func() { done <- closing.close(p, sess) }()
 				select {
 				case err := <-done:
 					require.NoError(t, err)
 				case <-time.After(3 * time.Second):
-					t.Fatal("the cut waited for the handler")
+					t.Fatal("Close waited for the handler")
 				}
 				assertSessionEnded(t, p, sess)
 			})
@@ -1053,7 +1053,7 @@ func TestSession_CloseOnAnHTTP3FrontSessionEndsTheConnection(t *testing.T) {
 	}
 }
 
-func TestSession_CloseOfAnHTTPConnectionEndsItNormally(t *testing.T) {
+func TestSession_CloseResetsAnHTTPConnectionWithARequestInFlight(t *testing.T) {
 	for _, front := range []string{"explicit", "serveconn"} {
 		t.Run(front, func(t *testing.T) {
 			p := testProxy(t)
@@ -1090,7 +1090,7 @@ func TestSession_CloseOfAnHTTPConnectionEndsItNormally(t *testing.T) {
 			sess := <-entered
 			time.Sleep(50 * time.Millisecond)
 			require.NoError(t, sess.Close())
-			assert.Equal(t, "FIN", peerEnd(conn, 3*time.Second))
+			assert.Equal(t, "RST", peerEnd(conn, 3*time.Second))
 		})
 	}
 }
@@ -1158,7 +1158,7 @@ func TestSession_CloseSharesItsDeadlineWithWhatItCarries(t *testing.T) {
 
 	start := time.Now()
 	require.NoError(t, front.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout*3/2, "the carrier's own legs got a deadline of their own")
+	assert.Less(t, time.Since(start), flushTimeout*3/2, "the carrier's own legs got a deadline of their own")
 	assert.Equal(t, <-got, <-got)
 }
 
@@ -1412,7 +1412,7 @@ func TestSession_CloseResetsAnHTTP3FrontRequest(t *testing.T) {
 	sess := <-got
 	start := time.Now()
 	require.NoError(t, sess.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout, "Session.Close waited past its deadline")
+	assert.Less(t, time.Since(start), flushTimeout, "Session.Close waited past its deadline")
 	var connErr error
 	select {
 	case <-conn.Context().Done():
@@ -1424,7 +1424,7 @@ func TestSession_CloseResetsAnHTTP3FrontRequest(t *testing.T) {
 	assertH3RequestReset(t, <-rt)
 	appErr, ok := errors.AsType[*quic.ApplicationError](connErr)
 	require.True(t, ok, "the connection ended with %v", connErr)
-	assert.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode, "the connection did not get its normal end once its request ended")
+	assert.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeInternalError), appErr.ErrorCode, "the connection closed with a request in flight ended as if it had none")
 }
 
 func assertH3RequestReset(t *testing.T, err error) {
@@ -1470,7 +1470,7 @@ func TestSession_CloseResetsATerminatedHTTP3Request(t *testing.T) {
 	sess := <-got
 	start := time.Now()
 	require.NoError(t, sess.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout, "Session.Close waited past its deadline")
+	assert.Less(t, time.Since(start), flushTimeout, "Session.Close waited past its deadline")
 	assert.Error(t, <-returned, "the handler's request context outlived Session.Close")
 	assertH3RequestReset(t, <-rt)
 }

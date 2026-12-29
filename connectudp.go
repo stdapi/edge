@@ -37,8 +37,6 @@ const (
 	// tunnelBufSize exceeds the largest packet the terminating stack writes, 1452 bytes in
 	// quic-go, plus the context ID and the capsule header.
 	tunnelBufSize = 2048
-	// tunnelDrainTimeout bounds the writes that end a tunnel to a client that stopped reading.
-	tunnelDrainTimeout = time.Second
 	// connectUDPUpgrade is the Upgrade token and the :protocol of RFC 9298.
 	connectUDPUpgrade = "connect-udp"
 )
@@ -51,13 +49,7 @@ var (
 // serveConnectUDP handles a CONNECT-UDP request, RFC 9298, an extended CONNECT over HTTP/2
 // and HTTP/3 and a GET with an Upgrade over HTTP/1.1. The tunnel's datagrams are placed by
 // the demultiplexer like a redirected socket's, and the tunnel is a session of its own.
-func (p *Proxy) serveConnectUDP(w http.ResponseWriter, r *http.Request, identity string, rq *request) {
-	if r.ProtoMajor >= 2 {
-		// The server ends the stream as this handler returns, so the cut waits for the return
-		// before it ends the connection under the stream, I3.
-		p.srv.serving.add()
-		defer p.srv.serving.done()
-	}
+func (p *Proxy) serveConnectUDP(w http.ResponseWriter, r *http.Request, identity string) {
 	target, err := targetFromConnectUDP(r)
 	if err != nil {
 		p.writeStatus(w, r, http.StatusBadRequest, err.Error())
@@ -104,7 +96,6 @@ func (p *Proxy) serveConnectUDP(w http.ResponseWriter, r *http.Request, identity
 	if r.ProtoMajor >= 2 {
 		sess.carrier = front
 	} else {
-		// The socket rides what the connection that sent the upgrade rides, Handover.
 		sess.carrier = front.carrier
 	}
 	sess.remoteAddr, sess.localAddr = front.remoteAddr, front.localAddr
@@ -115,39 +106,25 @@ func (p *Proxy) serveConnectUDP(w http.ResponseWriter, r *http.Request, identity
 	}
 
 	tun := newConnectUDPTunnel(d, sess, &contextFraming{target: target, upstream: upstream}, cancel)
-	defer tun.noSender()
 	sess.closer = tun
-	if r.ProtoMajor >= 2 {
-		// A tunnel on a stream ends through its closer, which the end of its connection runs,
-		// I1, armed once the fields its end reads are set.
-		defer sess.endWith(parentOf(r, front))()
-	}
 	if !d.publishTunnel(tun) {
 		p.writeStatus(w, r, http.StatusServiceUnavailable, "the proxy is at capacity or shutting down")
 		return
 	}
 	defer tun.close()
 
-	// A refused registration means the proxy is stopping. Returning would let the server
-	// answer 200 for a tunnel that is already gone, so the stream is reset instead.
-	if !p.srv.trackRegistered(tun) {
-		panic(http.ErrAbortHandler)
-	}
-	defer p.srv.untrack(tun)
-
+	defer p.srv.finish(sess, tun)
+	defer tun.noSender()
 	if err := p.srv.admitSession(sess, nil); err != nil {
 		if errors.Is(err, errSessionEnded) {
 			panic(http.ErrAbortHandler)
 		}
-		// A refusal is a cause, which the closer of the tunnel ends it with, I1.
 		tun.noSender()
-		_ = sess.endAfter(causeRefused, time.Now().Add(alertWriteTimeout), func() {
+		_ = sess.endAfter(causeRefused, time.Now().Add(flushTimeout), func() {
 			p.writeStatus(w, r, http.StatusForbidden, "the entries changed while the tunnel was admitted")
 		})
 		return
 	}
-	defer p.srv.untrackSession(sess)
-	p.srv.requests.release(rq)
 
 	pipe := p.openTunnel(ctx, w, r, tun)
 	if pipe == nil {
@@ -196,11 +173,9 @@ func (p *Proxy) openTunnel(ctx context.Context, w http.ResponseWriter, r *http.R
 		// The close of the tunnel and the client leaving its request end the wait for the
 		// SETTINGS.
 		capsules := peerWithoutDatagrams(ctx, r.Context(), w)
-		if c := tun.sess.end.first(); r.Context().Err() != nil && c != causeClosed && c != causeCut {
-			// The client left, a failed end through the closer, I1. A tunnel that Session.Close
-			// or the cut ended is accepted first, docs/lifecycle.md End forms.
+		if c := tun.sess.end.first(); r.Context().Err() != nil && c != causeClosed && c != causeShutdown {
 			tun.noSender()
-			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 			abortWith(w, r, http3.ErrCodeRequestCanceled)
 			return nil
 		}
@@ -212,7 +187,7 @@ func (p *Proxy) openTunnel(ctx context.Context, w http.ResponseWriter, r *http.R
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			// The 200 did not go out, a failed end of the client.
 			tun.noSender()
-			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 			abortWith(w, r, http3.ErrCodeRequestCanceled)
 			return nil
 		}
@@ -238,21 +213,19 @@ func (p *Proxy) openTunnel(ctx context.Context, w http.ResponseWriter, r *http.R
 		client, brw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			tun.noSender()
-			_ = tun.sess.endAfter(causeRefused, time.Now().Add(alertWriteTimeout), func() {
+			_ = tun.sess.endAfter(causeRefused, time.Now().Add(flushTimeout), func() {
 				p.writeStatus(w, r, http.StatusInternalServerError, "cannot hijack the connection for CONNECT-UDP")
 			})
 			return nil
 		}
 		sessionFromRequest(r).handOver()
-		// The tunnel registered before the hijack.
-		p.srv.removeFront(client)
 		// Anything the reader buffered past the request is already capsule data.
 		pipe := newSocketCapsulePipe(client, brw.Reader)
 		tun.accept(pipe)
 		if err := writeConnectUDPUpgrade(brw); err != nil {
-			// The client did not get its acceptance, a failed end of its socket, I1.
+			// The client did not get its acceptance, a failed end of its socket.
 			tun.noSender()
-			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
+			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(flushTimeout))
 			pipe.fail()
 			return nil
 		}
@@ -412,10 +385,7 @@ type connectUDPTunnel struct {
 	// answered is closed once the handler stored the pipe or gave up.
 	answered chan struct{}
 	// readEnd is closed once serve read its stream to an error, readErr.
-	readEnd chan struct{}
-	// refused is closed once refusing is set, which ends the wait of an inner closer for a
-	// handshake.
-	refused  chan struct{}
+	readEnd  chan struct{}
 	readErr  error
 	key      flowKey
 	upstream netip.AddrPort
@@ -429,9 +399,6 @@ type connectUDPTunnel struct {
 	// closed refuses datagrams that reach the demultiplexer after the tunnel ended, so a
 	// datagram in flight cannot recreate the flow the close removed.
 	closed atomic.Bool
-	// refusing refuses a new inner unit once the end of the tunnel began, I3, while the inner
-	// units already placed still receive their packets until they ended.
-	refusing atomic.Bool
 	// failed is set when the tunnel ends with its failed end, which the sender gives its stream.
 	failed atomic.Bool
 }
@@ -447,7 +414,6 @@ func newConnectUDPTunnel(d *quicDemux, sess *Session, framing tunnelFraming, can
 		sent:     make(chan struct{}),
 		answered: make(chan struct{}),
 		readEnd:  make(chan struct{}),
-		refused:  make(chan struct{}),
 	}
 	client := addrPort(sess.remoteAddr)
 	t.addr = &tunnelAddr{
@@ -478,20 +444,7 @@ func (t *connectUDPTunnel) accept(pipe tunnelPipe) {
 	t.answer()
 }
 
-// refuse begins the end of the tunnel for its inner units, I3.
-func (t *connectUDPTunnel) refuse() {
-	if !t.refusing.Swap(true) {
-		close(t.refused)
-	}
-}
-
-// streamFailed reports whether the peer reset the stream of the tunnel or broke its framing, on
-// HTTP/2 and HTTP/3, waiting until deadline for the read of the stream the end of its connection
-// ends. A read still running at deadline gives the failed end, I4.
 func (t *connectUDPTunnel) streamFailed(deadline time.Time) bool {
-	// The end of the tunnel began, so the read drains the stream without opening an inner unit,
-	// I3.
-	t.refuse()
 	pipe := t.pipe.Load()
 	if pipe == nil {
 		return false
@@ -503,8 +456,6 @@ func (t *connectUDPTunnel) streamFailed(deadline time.Time) bool {
 		if _, ok := p.conn.(*h2Stream); !ok {
 			return false
 		}
-		// net/http hands the bytes buffered before a reset out ahead of it, so the reader of the
-		// stream reads to its error first.
 		if !waitUntil(t.readEnd, deadline) {
 			return true
 		}
@@ -514,23 +465,19 @@ func (t *connectUDPTunnel) streamFailed(deadline time.Time) bool {
 	return false
 }
 
-// peerEnded runs the closer of the tunnel once err ended the read of its stream.
 func (t *connectUDPTunnel) peerEnded(err error) {
 	c := causePeer
 	if !cleanEnd(err) {
 		c = causePeerFailed
 		if endedWithConn(err) {
 			if carried, ok := t.sess.carrierEnd(); ok {
-				// The stream ended with its connection, which gives its cause, I3.
 				c = carried
 			}
 		}
 	}
-	_ = t.sess.endBy(c, time.Now().Add(alertWriteTimeout))
+	_ = t.sess.endBy(c, time.Now().Add(flushTimeout))
 }
 
-// noSender stands for the sender of a tunnel once the handler returns, which no closer then
-// waits for.
 func (t *connectUDPTunnel) noSender() {
 	t.sentOnce.Do(func() { close(t.sent) })
 	t.answer()
@@ -548,7 +495,7 @@ func (t *connectUDPTunnel) serve(ctx context.Context, pipe tunnelPipe) {
 		if err != nil {
 			t.readErr = err
 			close(t.readEnd)
-			// A tunnel runs no handler, so a peer end of its stream runs its closer, I1.
+			// A tunnel runs no handler, so a peer end of its stream runs its closer.
 			t.peerEnded(err)
 			break
 		}
@@ -559,19 +506,15 @@ func (t *connectUDPTunnel) serve(ctx context.Context, pipe tunnelPipe) {
 		t.upstream = upstream
 		t.d.dispatch(t.addr, payload, true)
 	}
-	// The deadline close armed bounds the drain of every pipe but QUIC datagrams while the client
-	// reads its connection. A QUIC datagram waits for room in the connection's queue, so that
-	// stream is ended here after tunnelDrainTimeout, and a send still waiting returns once the
-	// queue has room or the connection ends.
 	if dp, isDatagrams := pipe.(*datagramPipe); !isDatagrams || dp.capsules {
 		<-t.sent
 		return
 	}
-	drained := time.NewTimer(tunnelDrainTimeout)
-	defer drained.Stop()
+	flushed := time.NewTimer(flushTimeout)
+	defer flushed.Stop()
 	select {
 	case <-t.sent:
-	case <-drained.C:
+	case <-flushed.C:
 		_ = pipe.close()
 	}
 }
@@ -599,7 +542,7 @@ func putTunnelBuf(b []byte) {
 	}
 }
 
-// sender is the one goroutine writing the pipe. Once the tunnel is done it drains the queue,
+// sender is the one goroutine writing the pipe. Once the tunnel is done it empties the queue,
 // the CONNECTION_CLOSE of every inner connection among it, then ends the pipe, unless serve
 // ended it first.
 func (t *connectUDPTunnel) sender(pipe tunnelPipe) {
@@ -624,7 +567,7 @@ func (t *connectUDPTunnel) sender(pipe tunnelPipe) {
 	}
 	// The end shares the deadline of a closer, so the closer does not reset a stream after
 	// its normal end has begun.
-	deadline := time.Now().Add(alertWriteTimeout)
+	deadline := time.Now().Add(flushTimeout)
 	if n := t.deadline.Load(); n != 0 {
 		deadline = time.Unix(0, n)
 	}
@@ -649,21 +592,15 @@ func (t *connectUDPTunnel) sendDatagram(pipe tunnelPipe, b []byte) {
 	}
 }
 
-func (t *connectUDPTunnel) Close() error { return t.closeBy(time.Now().Add(alertWriteTimeout)) }
+func (t *connectUDPTunnel) Close() error { return t.endBy(causeReturned, time.Now().Add(flushTimeout)) }
 
-func (t *connectUDPTunnel) closeBy(deadline time.Time) error { return t.endBy(causeClosed, deadline) }
-
-// endBy ends the tunnel with the forms c gives, returning once the stream ended. A stream still
-// ending at deadline gets its failed end, I4.
 func (t *connectUDPTunnel) endBy(c cause, deadline time.Time) error {
 	t.deadline.CompareAndSwap(0, deadline.UnixNano())
-	t.closeInner(c, deadline)
-	t.closeWith(formOf(framed, c, false) == formFailed)
+	t.closeWith(formOf(framed, c) == formFailed)
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	pipe := t.pipe.Load()
 	if pipe == nil {
-		// The handler is past the admission and stores its pipe or gives up at once.
 		select {
 		case <-t.answered:
 		case <-timer.C:
@@ -676,8 +613,7 @@ func (t *connectUDPTunnel) endBy(c cause, deadline time.Time) error {
 	select {
 	case <-t.sent:
 	case <-timer.C:
-		if t.ending.Load() {
-			// The normal end has begun under the same deadline, which ends it now.
+		if t.ending.Load() && deadline.UnixNano() >= t.deadline.Load() {
 			<-t.sent
 			return nil
 		}
@@ -686,74 +622,44 @@ func (t *connectUDPTunnel) endBy(c cause, deadline time.Time) error {
 	return nil
 }
 
-// closeInner runs the closer of every session the tunnel carries, as the closer of any carrier
-// does, I3.
-func (t *connectUDPTunnel) closeInner(c cause, deadline time.Time) {
-	d := t.d
-	d.mu.Lock()
-	// Refused from here on, no inner unit joins the ones closed below.
-	t.refuse()
-	var sessions []*Session
-	if flow := d.flows[t.key]; flow != nil {
-		for _, conn := range flow.conns {
-			if conn.sess != nil {
-				sessions = append(sessions, conn.sess)
-			}
-		}
-		for _, u := range flow.udp {
-			if u.sess != nil {
-				sessions = append(sessions, u.sess)
-			}
-		}
-	}
-	d.mu.Unlock()
-	var wg sync.WaitGroup
-	for _, sess := range sessions {
-		wg.Go(func() { _ = sess.endBy(carriedCause(c), deadline) })
-	}
-	wg.Wait()
-}
-
-// close ends the tunnel. Every inner connection is closed with a CONNECTION_CLOSE sent
-// through the tunnel, every datagram flow is closed, the stack is torn down, and the stream
-// is ended once those closes are sent.
 func (t *connectUDPTunnel) close() { t.closeWith(false) }
 
-// closeWith is close. An inner connection with a request or a stream in flight gets its failed
-// end, and so does every other one when failed reports a failed end of the tunnel's client leg.
 func (t *connectUDPTunnel) closeWith(failed bool) {
 	t.closeOnce.Do(func() {
 		d := t.d
 		d.mu.Lock()
 		t.failed.Store(failed)
-		t.refuse()
 		t.closed.Store(true)
-		var inner []innerConn
-		var sockets []net.Conn
-		var pending []expiredConn
+		var sessions []*Session
+		var unplaced []expiredConn
 		if flow := d.flows[t.key]; flow != nil {
 			for _, conn := range flow.conns {
 				if conn.state.sniffing() {
-					// A connection still being placed has no quic-go connection to refuse it.
-					pending = append(pending, expiredConn{client: flow.client, conn: conn})
-					conn.end()
+					unplaced = append(unplaced, expiredConn{client: flow.client, conn: conn})
 				}
-				ic := innerConn{qc: conn.qc, sess: conn.sess}
 				if conn.sess != nil {
-					if cl, ok := conn.sess.closer.(*quicConnCloser); ok {
-						cl.ran.Store(true)
-						ic.legs = cl.legs.Load()
-					}
+					sessions = append(sessions, conn.sess)
 				}
-				if ic.qc != nil || ic.legs != nil {
-					inner = append(inner, ic)
-				}
-				d.removeConnLocked(flow, conn)
 			}
-			for key, u := range flow.udp {
-				sockets = append(sockets, u.endLocked()...)
-				delete(flow.udp, key)
-				d.udps--
+			for _, u := range flow.udp {
+				sessions = append(sessions, u.sess)
+			}
+		}
+		d.mu.Unlock()
+
+		var ending sync.WaitGroup
+		for _, sess := range sessions {
+			ending.Go(func() { _ = sess.endBy(causeCarrierEnded, time.Now().Add(flushTimeout)) })
+		}
+		ending.Wait()
+		for _, r := range unplaced {
+			d.sendRefusal(r.client, r.conn, quic.ConnectionRefused)
+		}
+
+		d.mu.Lock()
+		if flow := d.flows[t.key]; flow != nil {
+			for _, conn := range flow.conns {
+				d.removeConnLocked(flow, conn)
 			}
 			delete(d.flows, t.key)
 		}
@@ -765,37 +671,11 @@ func (t *connectUDPTunnel) closeWith(failed bool) {
 			}
 		}
 		d.mu.Unlock()
-
-		// CloseWithError returns once the close has been written, so the packet is queued
-		// before the stack goes and before the stream is ended behind it. The origin legs of
-		// the connections the tunnel carries end with them.
-		for _, ic := range inner {
-			end := closeNoError
-			if failed || ic.inFlight(d.p.srv.requests) {
-				end = closeFailed
-			}
-			// The origin legs first, so a handler woken by the end of the client leg cannot
-			// fail them.
-			if ic.legs != nil {
-				ic.legs.endLegs(failed || ic.inFlight(d.p.srv.requests), time.Now().Add(alertWriteTimeout))
-			}
-			if ic.qc != nil {
-				_ = end(ic.qc)
-			}
-		}
-		for _, r := range pending {
-			// Pending, CONNECTION_REFUSED, docs/lifecycle.md End forms, queued before the end of
-			// the stream as the CONNECTION_CLOSE of the others.
-			d.sendRefusal(r.client, r.conn, quic.ConnectionRefused)
-		}
-		for _, s := range sockets {
-			_ = s.Close()
-		}
 		for _, it := range stacks {
 			d.closeIntercept(it)
 		}
 		if pipe := t.pipe.Load(); pipe != nil {
-			_ = (*pipe).setWriteDeadline(time.Now().Add(tunnelDrainTimeout))
+			_ = (*pipe).setWriteDeadline(time.Now().Add(flushTimeout))
 		}
 		close(t.done)
 		if t.cancel != nil {
@@ -804,24 +684,10 @@ func (t *connectUDPTunnel) closeWith(failed bool) {
 	})
 }
 
-// innerConn is a QUIC connection a tunnel carries, as its tunnel ends it.
-type innerConn struct {
-	qc   *quic.Conn
-	legs *QUICCtx
-	sess *Session
-}
-
-func (ic innerConn) inFlight(requests *requestList) bool {
-	return (ic.legs != nil && ic.legs.streams.Load() > 0) || (ic.sess != nil && requests.hasOf(ic.sess))
-}
-
-// publishTunnel places the tunnel's flow in the demultiplexer, inside the draining critical
-// section, so a shutdown either refuses it or finds it.
 func (d *quicDemux) publishTunnel(t *connectUDPTunnel) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// A tunnel reaches here only when it arrived before the start of a drain.
-	if d.closing.Load() {
+	if d.stopped.Load() {
 		return false
 	}
 	return d.flowLocked(t.key, t.addr, time.Now()) != nil
