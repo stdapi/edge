@@ -1455,6 +1455,7 @@ func TestClose_EndsASOCKS5Connection(t *testing.T) {
 	_ = resp.Body.Close()
 
 	sess := waitForSessions(t, p, 1)[0]
+	waitForReturnedHandler(t, sess)
 	assert.Equal(t, "allowed.test", sess.Target().Host)
 	require.NoError(t, sess.Close())
 	_, err = br.ReadByte()
@@ -1904,7 +1905,7 @@ func TestClose_SendsCloseNotifyOnATerminatedHTTPConnection(t *testing.T) {
 	resp, err := http.ReadResponse(br, nil)
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
-	waitForSessions(t, p, 1)
+	waitForReturnedHandler(t, waitForSessions(t, p, 1)[0])
 
 	require.NoError(t, p.Close())
 	_, _ = io.ReadAll(br)
@@ -2188,8 +2189,7 @@ func TestClose_WritesTheCloseNotifyBeforeClosingTheSocket(t *testing.T) {
 	resp, err = http.ReadResponse(tbr, nil)
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
-	sess := waitForSessions(t, p, 1)[0]
-	require.Eventually(t, func() bool { return !sess.handlers.active() }, 3*time.Second, time.Millisecond)
+	waitForReturnedHandler(t, waitForSessions(t, p, 1)[0])
 
 	go func() { _ = p.Close() }()
 	// The pipe has no buffer, so the close_notify waits for this read.
@@ -2649,7 +2649,11 @@ func TestShutdown_EndsAFrontConnectionThatSentNothing(t *testing.T) {
 
 func TestServe_CallerTLS12ListenerSendsItsCloseNotifyFirst(t *testing.T) {
 	p := testProxy(t)
-	p.MustAdd("allowed.test/", okHandler)
+	got := make(chan *Session, 1)
+	p.MustAdd("allowed.test/", func(c *HTTPCtx) (*http.Response, error) {
+		got <- c.Session()
+		return okHandler(c)
+	})
 	cert, err := p.cfg.ca.Leaf("127.0.0.1")
 	require.NoError(t, err)
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2669,6 +2673,7 @@ func TestServe_CallerTLS12ListenerSendsItsCloseNotifyFirst(t *testing.T) {
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
+	waitForReturnedHandler(t, <-got)
 	start := time.Now()
 	go func() { _ = p.Close() }()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

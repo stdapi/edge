@@ -53,6 +53,14 @@ func waitForSessions(t *testing.T, p *Proxy, want int) []*Session {
 	return nil
 }
 
+// waitForReturnedHandler waits for sess to have no active handler. A client
+// reads the end of a response slightly before the handler counts as returned, and a close in
+// between resets the connection.
+func waitForReturnedHandler(t *testing.T, sess *Session) {
+	t.Helper()
+	require.Eventually(t, func() bool { return !sess.handlers.active() }, 3*time.Second, time.Millisecond)
+}
+
 // tunneledOrigin starts a TLS origin the proxy is told to tunnel, and returns a client
 // reaching it through the proxy along with the origin URL.
 // streamedOrigin arms p with a stream entry for a TLS origin and returns a client that trusts
@@ -1042,7 +1050,9 @@ func TestSession_CloseOnAnHTTP3FrontSessionEndsTheConnection(t *testing.T) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
-	require.NoError(t, (<-got).Close())
+	sess := <-got
+	waitForReturnedHandler(t, sess)
+	require.NoError(t, sess.Close())
 	select {
 	case <-conn.Context().Done():
 		var appErr *quic.ApplicationError
