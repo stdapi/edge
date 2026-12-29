@@ -634,6 +634,11 @@ func idleSOCKS5Proxy(t *testing.T) (*Proxy, <-chan clientEnd) {
 }
 
 func idleHTTP2Proxy(t *testing.T) (*Proxy, <-chan clientEnd) {
+	p, told, _ := tunnelThroughHTTP2Proxy(t)
+	return p, told
+}
+
+func tunnelThroughHTTP2Proxy(t *testing.T) (*Proxy, <-chan clientEnd, net.Conn) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	cert, err := ca.Leaf("127.0.0.1")
@@ -669,7 +674,7 @@ func idleHTTP2Proxy(t *testing.T) (*Proxy, <-chan clientEnd) {
 		defer up.mu.Unlock()
 		return len(up.h2conns) == 1
 	}, 3*time.Second, time.Millisecond)
-	return p, told
+	return p, told, c
 }
 
 // toldConn reports the end its reader got.
@@ -688,4 +693,47 @@ func (c *toldConn) Read(b []byte) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+func TestShutdown_EndsAtItsContextOverAnHTTP2ProxyThatNeverCloses(t *testing.T) {
+	p := afterLastTunnelThroughHTTP2Proxy(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	assert.ErrorIs(t, p.Shutdown(ctx), context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), flushTimeout/2, "waited for the proxy to close")
+}
+
+func TestClose_InterruptsAShutdownOverAnHTTP2ProxyThatNeverCloses(t *testing.T) {
+	p := afterLastTunnelThroughHTTP2Proxy(t)
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- p.Shutdown(context.Background()) }()
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	require.NoError(t, p.Close())
+	assert.Less(t, time.Since(start), flushTimeout/2, "waited for the proxy to close")
+	assert.ErrorIs(t, <-shutdown, ErrProxyClosed)
+	assert.Less(t, time.Since(start), flushTimeout/2, "Shutdown outlived Close")
+}
+
+// afterLastTunnelThroughHTTP2Proxy returns a proxy with no session left, connected over HTTP/2
+// to a proxy that never closes.
+func afterLastTunnelThroughHTTP2Proxy(t *testing.T) *Proxy {
+	p, _, client := tunnelThroughHTTP2Proxy(t)
+	require.NoError(t, client.(*net.TCPConn).SetLinger(0))
+	require.NoError(t, client.Close())
+	require.Eventually(t, func() bool {
+		p.srv.mu.Lock()
+		defer p.srv.mu.Unlock()
+		return len(p.srv.sessions)+len(p.srv.conns) == 0
+	}, 3*time.Second, time.Millisecond)
+	return p
+}
+
+func TestShutdown_ConcurrentCallsBothSucceed(t *testing.T) {
+	p := afterLastTunnelThroughHTTP2Proxy(t)
+	other := make(chan error, 1)
+	go func() { other <- p.Shutdown(context.Background()) }()
+	require.NoError(t, p.Shutdown(context.Background()))
+	require.NoError(t, <-other)
 }

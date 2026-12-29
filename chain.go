@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -192,8 +193,7 @@ func (u *upstreamDialer) close(cs cause, deadline time.Time) {
 		waitUntil(zero, deadline)
 	}
 	u.mu.Lock()
-	conns, h2conns, draining := u.conns, u.h2conns, u.draining
-	u.conns, u.h2conns, u.draining = nil, nil, nil
+	conns, h2conns, draining := maps.Clone(u.conns), maps.Clone(u.h2conns), slices.Clone(u.draining)
 	u.mu.Unlock()
 	proxies := make(map[*quic.Conn]struct{}, len(conns))
 	for _, cc := range conns {

@@ -38,11 +38,14 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	}
 	err := p.srv.stopAccepting()
 	p.srv.announceShutdown()
-	if werr := p.srv.waitIdle(ctx); werr != nil {
-		p.srv.close(causeClosed, closeTimeout)
+	werr := p.srv.waitIdle(ctx)
+	if werr == nil {
+		werr = p.srv.shutdownUpstream(ctx)
+	}
+	p.srv.close()
+	if werr != nil {
 		return werr
 	}
-	p.srv.close(causeShutdown, flushTimeout)
 	return err
 }
 
@@ -52,7 +55,7 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 // may be lost. For a graceful shutdown, use Shutdown.
 func (p *Proxy) Close() error {
 	err := p.srv.stopAccepting()
-	p.srv.close(causeClosed, closeTimeout)
+	p.srv.close()
 	return err
 }
 
@@ -135,7 +138,32 @@ func (s *server) closeIdle(since time.Time) (allClosed bool) {
 	return allClosed
 }
 
-func (s *server) close(cs cause, timeout time.Duration) {
+func (s *server) shutdownUpstream(ctx context.Context) error {
+	s.upstreamOnce.Do(func() {
+		s.cancel()
+		go func() {
+			s.fwd.close(causeShutdown, time.Now().Add(flushTimeout))
+			if !s.isClosed() {
+				close(s.upstreamFlushed)
+			}
+		}()
+	})
+	select {
+	case <-s.upstreamFlushed:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.closed:
+		select {
+		case <-s.upstreamFlushed:
+			return nil
+		default:
+			return ErrProxyClosed
+		}
+	}
+}
+
+func (s *server) close() {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		close(s.closed)
@@ -172,7 +200,7 @@ func (s *server) close(cs cause, timeout time.Duration) {
 			closing.Go(d.close)
 		}
 		closing.Wait()
-		s.fwd.close(cs, time.Now().Add(timeout))
+		s.fwd.close(causeClosed, time.Now().Add(closeTimeout))
 	})
 }
 

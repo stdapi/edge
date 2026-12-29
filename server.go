@@ -71,10 +71,12 @@ type server struct {
 	demuxes    map[*quicDemux]struct{}
 	tunnels    *quicDemux
 
-	closed    chan struct{}
-	mu        sync.Mutex
-	closeOnce sync.Once
-	stopping  atomic.Bool
+	closed          chan struct{}
+	upstreamFlushed chan struct{}
+	mu              sync.Mutex
+	closeOnce       sync.Once
+	upstreamOnce    sync.Once
+	stopping        atomic.Bool
 }
 
 func newServer(p *Proxy) (*server, error) {
@@ -83,14 +85,15 @@ func newServer(p *Proxy) (*server, error) {
 		return nil, err
 	}
 	s := &server{
-		p:          p,
-		fwd:        fwd,
-		listeners:  make(map[*net.Listener]struct{}),
-		conns:      make(map[net.Conn]struct{}),
-		sessions:   make(map[*Session]struct{}),
-		quicFronts: make(map[*quicFront]struct{}),
-		demuxes:    make(map[*quicDemux]struct{}),
-		closed:     make(chan struct{}),
+		p:               p,
+		fwd:             fwd,
+		listeners:       make(map[*net.Listener]struct{}),
+		conns:           make(map[net.Conn]struct{}),
+		sessions:        make(map[*Session]struct{}),
+		quicFronts:      make(map[*quicFront]struct{}),
+		demuxes:         make(map[*quicDemux]struct{}),
+		closed:          make(chan struct{}),
+		upstreamFlushed: make(chan struct{}),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.front = s.newHTTPServer(p.serveProxyRequest, s.frontConnContext)

@@ -53,8 +53,6 @@ type forwarder struct {
 	retired     [maxPools]*upstreamPool
 	retiredNext int
 	mu          sync.Mutex
-	// closed runs close once, and a later or concurrent call returns once it has ended.
-	closed sync.Once
 }
 
 // poolKey includes the proxy, as the key of net/http does, so a request through another
@@ -401,10 +399,6 @@ func newForwarder(p *Proxy) (*forwarder, error) {
 }
 
 func (f *forwarder) close(cs cause, deadline time.Time) {
-	f.closed.Do(func() { f.endBy(cs, deadline) })
-}
-
-func (f *forwarder) endBy(cs cause, deadline time.Time) {
 	f.mu.Lock()
 	pools := f.pools.Values()
 	for _, pool := range f.retired {
