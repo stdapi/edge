@@ -2188,7 +2188,8 @@ func TestClose_WritesTheCloseNotifyBeforeClosingTheSocket(t *testing.T) {
 	resp, err = http.ReadResponse(tbr, nil)
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
-	waitForSessions(t, p, 1)
+	sess := waitForSessions(t, p, 1)[0]
+	require.Eventually(t, func() bool { return !sess.handlers.active() }, 3*time.Second, time.Millisecond)
 
 	go func() { _ = p.Close() }()
 	// The pipe has no buffer, so the close_notify waits for this read.
