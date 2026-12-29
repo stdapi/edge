@@ -86,7 +86,7 @@ func (p *Proxy) spliceWebSocket(c *routeCtx, w http.ResponseWriter, r *http.Requ
 	sess.upgrade = r.Clone(r.Context())
 
 	if !p.srv.takeFront(client, pipe) {
-		// The cut started, which gives both connections their failed end.
+		// The close started, which gives both connections their failed end.
 		abort(client)
 		if raw != nil {
 			abort(raw)
@@ -123,7 +123,7 @@ func (p *Proxy) spliceWebSocket(c *routeCtx, w http.ResponseWriter, r *http.Requ
 	}
 	if err != nil {
 		// The client did not get the 101, a failed end of its leg, which the origin that sent it
-		// gets too, I1.
+		// gets too.
 		close(pipe.accepted)
 		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
 		return fmt.Errorf("write upgrade response: %w", err)
@@ -149,7 +149,7 @@ func (p *Proxy) spliceWebSocket(c *routeCtx, w http.ResponseWriter, r *http.Requ
 	pipe.ws.Store(wc)
 	close(pipe.accepted)
 	if sess.end.first() != causeNone {
-		// A closer that ran during the 101 ends the session with its Close frames, I1.
+		// A closer that ran during the 101 ends the session with its Close frames.
 		<-sess.end.done
 		return nil
 	}
@@ -242,7 +242,7 @@ func (p *Proxy) serveUpgradedStream(c *routeCtx, w http.ResponseWriter, r *http.
 	upSess.closer = (*tcpCloser)(sc)
 
 	if !p.srv.takeFront(client, pipe) {
-		// The cut started, which gives both connections their failed end.
+		// The close started, which gives both connections their failed end.
 		abort(client)
 		if raw != nil {
 			abort(raw)
@@ -273,7 +273,7 @@ func (p *Proxy) serveUpgradedStream(c *routeCtx, w http.ResponseWriter, r *http.
 	}
 	if err != nil {
 		// The client did not get the 101, a failed end of its leg, which the origin that sent it
-		// gets too, I1.
+		// gets too.
 		_ = upSess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
 		return fmt.Errorf("write upgrade response: %w", err)
 	}
@@ -361,7 +361,9 @@ type upgradedPipe struct {
 	ws atomic.Pointer[WebSocketCtx]
 }
 
-func (u *upgradedPipe) Close() error { return u.endBy(causeCut, time.Now().Add(alertWriteTimeout)) }
+func (u *upgradedPipe) Close() error {
+	return u.endBy(causeProxyClose, time.Now().Add(alertWriteTimeout))
+}
 
 func (u *upgradedPipe) endBy(c cause, deadline time.Time) error {
 	failed := formOf(framed, c, false) == formFailed
@@ -374,10 +376,10 @@ func (u *upgradedPipe) endBy(c cause, deadline time.Time) error {
 			ws.abortHops(deadline)
 			return nil
 		}
-		ws.endBy(c == causeClosed || c == causeCut, deadline)
+		ws.endBy(c == causeClosed || c == causeProxyClose, deadline)
 		return nil
 	}
-	if failed || c == causeCut || c == causeClosed || u.accepted != nil {
+	if failed || c == causeProxyClose || c == causeClosed || u.accepted != nil {
 		// No handler runs, so the pipe ends as a byte stream, each leg with its failed end.
 		var wg sync.WaitGroup
 		wg.Go(func() { abortBy(u.client, deadline) })
@@ -409,8 +411,7 @@ func (p *Proxy) pipeSession(c *routeCtx, r *http.Request, kind Kind, e *entry, p
 	sess := newSession(p, ctx, nil, target, kind, protoOfRequest(r))
 	sess.cancel = cancel
 	sess.closer = pipe
-	// The socket rides what the connection that sent the upgrade rides, docs/lifecycle.md
-	// Handover.
+	// The socket rides what the connection that sent the upgrade rides.
 	if from := sessionFromRequest(r); from != nil {
 		sess.carrier = from.carrier
 	}

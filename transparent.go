@@ -75,7 +75,7 @@ func (p *Proxy) acceptEach(ln net.Listener, serve func(net.Conn) error, closed s
 		}
 		delay = 0
 
-		// Tracked at its accept, so a drain that starts before its goroutine runs serves it.
+		// Tracked at its accept, so a graceful shutdown that starts before its goroutine runs serves it.
 		if !p.srv.tryTrack(conn) {
 			abort(conn)
 			continue
@@ -91,7 +91,7 @@ func (p *Proxy) acceptEach(ln net.Listener, serve func(net.Conn) error, closed s
 // ServeConn serves one already accepted connection as if it had been transparently
 // redirected. It takes ownership of conn and closes it when done. It returns once the
 // connection ended: [ErrProxyClosed] when called after [Proxy.Shutdown] or [Proxy.Close]
-// started or once a cut ended it, nil when a normal cause such as [Session.Close] or a refusal
+// started or once a close ended it, nil when a normal cause such as [Session.Close] or a refusal
 // ended it, and otherwise the error that ended it.
 func (p *Proxy) ServeConn(conn net.Conn) error {
 	if !p.srv.tryTrack(conn) {
@@ -100,13 +100,13 @@ func (p *Proxy) ServeConn(conn net.Conn) error {
 	}
 	var sess *Session
 	err := p.serveRedirectedAs(conn, &sess)
-	if p.srv.cutting() {
-		// The error a handler returns on the end of its context is the cut's.
+	if p.srv.closeStarted() {
+		// The error a handler returns on the end of its context is the close's.
 		return ErrProxyClosed
 	}
 	if sess != nil {
 		switch c := sess.end.first(); {
-		case c == causeCut:
+		case c == causeProxyClose:
 			err = ErrProxyClosed
 		case c != causeNone && !c.failed():
 			err = nil
@@ -126,8 +126,8 @@ func (p *Proxy) serveRedirectedAs(conn net.Conn, registered **Session) error {
 		p.srv.untrack(conn)
 	}()
 
-	// The session context ends with the session, by its closer or its end, and a drain leaves
-	// it running.
+	// The session context ends with the session, by its closer or its end, and a graceful shutdown
+	// leaves it running.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

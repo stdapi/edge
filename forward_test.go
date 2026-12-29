@@ -339,7 +339,7 @@ func TestGatedConn_CloseNotifyIsBounded(t *testing.T) {
 	assert.Less(t, time.Since(start), 2*alertWriteTimeout, "the close_notify waited past T")
 }
 
-func TestForward_CutCancelsTheDialsInProgress(t *testing.T) {
+func TestForward_CloseCancelsTheDialsInProgress(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	started, canceled := make(chan struct{}, 1), make(chan struct{})
@@ -370,7 +370,7 @@ func TestForward_CutCancelsTheDialsInProgress(t *testing.T) {
 	select {
 	case <-canceled:
 	default:
-		t.Fatal("the cut returned before a dial it canceled")
+		t.Fatal("the close returned before a dial it canceled")
 	}
 }
 

@@ -292,7 +292,7 @@ type servedConn struct {
 	net.Conn
 	sess *Session
 	l    *singleConnListener
-	// begun runs at the first byte read, set while the drain may end the connection.
+	// begun runs at the first byte read, set while the graceful shutdown may end the connection.
 	begun atomic.Pointer[func()]
 	sessionCancel
 	once sync.Once
@@ -319,7 +319,7 @@ func (c *servedConn) Write(b []byte) (int, error) {
 
 func (c *servedConn) Close() error {
 	if c.headerTimedOut() {
-		// The read header timeout is a failed cause, docs/lifecycle.md Timers.
+		// The read header timeout is a failed cause.
 		c.Abort()
 		return nil
 	}
@@ -370,7 +370,7 @@ func servedConnOf(c net.Conn) *servedConn {
 // path in net/http and in this package funnels through Close, so one hook covers them all.
 type sessionCancel struct {
 	cancel context.CancelFunc
-	// sess is the session of the connection, set once the connection has one, while a cut may
+	// sess is the session of the connection, set once the connection has one, while a close may
 	// close the connection.
 	sess atomic.Pointer[Session]
 	// failure is the first error of a read the peer failed or of a write it refused.
@@ -505,9 +505,8 @@ func (s *sessionCancel) causeOfEnd() cause {
 }
 
 // headerTimedOut reports whether a read timed out before a request reached a handler, the read
-// header timeout of the first request, which gives the connection its failed end,
-// docs/lifecycle.md Timers. net/http also times out its own reads with a past deadline once a
-// request began.
+// header timeout of the first request, which gives the connection its failed end. net/http also
+// times out its own reads with a past deadline once a request began.
 func (s *sessionCancel) headerTimedOut() bool {
 	if !s.timedOut.Load() || s.ending.Load() {
 		return false
@@ -530,7 +529,7 @@ func (s *sessionCancel) arm(cancel context.CancelFunc) {
 }
 
 // fire starts the closer of the session once the connection closed, which ends the units on
-// the connection, I1 and I3, then cancels the session context, so the units the context ends
+// the connection, then cancels the session context, so the units the context ends
 // read the cause of their carrier. The closer closes the layers over this one, so it runs off
 // the Close in progress, the session registered until it ended.
 func (s *sessionCancel) fire() {
@@ -967,27 +966,27 @@ func (s *h2Stream) Abort() {
 	_ = s.body.Close()
 }
 
-// streamCut ends a CONNECT stream with a reset, and the context of its session, when
-// [Session.Close] or a shutdown cut closes it. A clean end would read as the origin closing the
-// connection, RFC 9113 section 8.5.
-type streamCut struct {
+// streamCloser ends a CONNECT stream with a reset, and the context of its session, when
+// [Session.Close] or the close of the proxy ends it. A clean end would read as the origin closing
+// the connection, RFC 9113 section 8.5.
+type streamCloser struct {
 	s      *h2Stream
 	cancel context.CancelFunc
 	// sess is the session of the stream, nil for none.
 	sess *Session
 }
 
-func (c *streamCut) Close() error {
+func (c *streamCloser) Close() error {
 	if c.sess != nil && c.sess.end.first() != causeNone {
 		// The closer of the session decided the forms of the stream, which ends as its handler
-		// returns, I1.
+		// returns.
 		c.cancel()
 		return nil
 	}
-	return c.endBy(causeCut, time.Now())
+	return c.endBy(causeProxyClose, time.Now())
 }
 
-func (c *streamCut) endBy(cs cause, _ time.Time) error {
+func (c *streamCloser) endBy(cs cause, _ time.Time) error {
 	if formOf(byteStream, cs, false) == formNormal {
 		_ = c.s.Close()
 	} else {
@@ -1357,7 +1356,7 @@ func endCopy(src, dst net.Conn, err error) {
 		}
 		halfClose(dst)
 	case errors.As(err, new(writeError)):
-		// What src was sent before still reaches it, I2.
+		// What src was sent before still reaches it.
 		abortAfterFlush(src)
 	default:
 		abortAfterFlush(dst)
@@ -1369,7 +1368,7 @@ func endCopy(src, dst net.Conn, err error) {
 func abortAfterFlush(c net.Conn) { abortBy(c, time.Now().Add(alertWriteTimeout)) }
 
 // abortBy is the failed end of TCP: a reset once the peer acknowledged what was written to c,
-// waiting at most until deadline, docs/lifecycle.md End forms.
+// waiting at most until deadline.
 func abortBy(c net.Conn, deadline time.Time) {
 	if sock := socketOf(c); sock != nil {
 		for time.Now().Before(deadline) {
@@ -1566,8 +1565,8 @@ func (c *tlsConn) Close() error {
 	err := net.ErrClosed
 	c.once.Do(func() {
 		if sc := cancelConnOf(c.socket.Conn); sc != nil && sc.headerTimedOut() {
-			// The read header timeout is the failed end, no close_notify, docs/lifecycle.md
-			// Timers, and the close of the socket resets it.
+			// The read header timeout is the failed end, no close_notify, and the close of the socket
+			// resets it.
 			err = c.socket.Close()
 			return
 		}
@@ -1632,8 +1631,8 @@ type tlsSocket struct {
 	cut    atomic.Bool
 	// eof is set once a read reached the end of the socket.
 	eof atomic.Bool
-	// limit caps the write deadlines of a close in nanoseconds since the epoch, zero for T from
-	// each of them.
+	// limit caps the write deadlines of a close in nanoseconds since the epoch, zero for
+	// alertWriteTimeout from each of them.
 	limit atomic.Int64
 }
 
@@ -1872,8 +1871,8 @@ func (c normalEnd) endBy(cs cause, deadline time.Time) error {
 		_ = c.Conn.Close()
 		return nil
 	}
-	if sc := cancelConnOf(c.Conn); cs == causeCut && sc != nil && sc.sess.Load() != nil && sc.sess.Load().Protocol() == HTTP2 {
-		// The cut gave the connection its GOAWAY, and net/http writes the end of each stream
+	if sc := cancelConnOf(c.Conn); cs == causeProxyClose && sc != nil && sc.sess.Load() != nil && sc.sess.Load().Protocol() == HTTP2 {
+		// The close gave the connection its GOAWAY, and net/http writes the end of each stream
 		// and the GOAWAY from its own goroutines, then closes the connection once its streams
 		// ended. The normal end under it waits for that close, within the deadline.
 		waitUntil(sc.closedCh(), deadline)

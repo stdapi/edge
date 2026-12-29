@@ -53,8 +53,8 @@ var (
 // the demultiplexer like a redirected socket's, and the tunnel is a session of its own.
 func (p *Proxy) serveConnectUDP(w http.ResponseWriter, r *http.Request, identity string, rq *request) {
 	if r.ProtoMajor >= 2 {
-		// The server ends the stream as this handler returns, so the cut waits for the return
-		// before it ends the connection under the stream, I3.
+		// The server ends the stream as this handler returns, so the close waits for the return
+		// before it ends the connection under the stream.
 		p.srv.serving.add()
 		defer p.srv.serving.done()
 	}
@@ -119,7 +119,7 @@ func (p *Proxy) serveConnectUDP(w http.ResponseWriter, r *http.Request, identity
 	sess.closer = tun
 	if r.ProtoMajor >= 2 {
 		// A tunnel on a stream ends through its closer, which the end of its connection runs,
-		// I1, armed once the fields its end reads are set.
+		// armed once the fields its end reads are set.
 		defer sess.endWith(parentOf(r, front))()
 	}
 	if !d.publishTunnel(tun) {
@@ -139,7 +139,7 @@ func (p *Proxy) serveConnectUDP(w http.ResponseWriter, r *http.Request, identity
 		if errors.Is(err, errSessionEnded) {
 			panic(http.ErrAbortHandler)
 		}
-		// A refusal is a cause, which the closer of the tunnel ends it with, I1.
+		// A refusal is a cause, which the closer of the tunnel ends it with.
 		tun.noSender()
 		_ = sess.endAfter(causeRefused, time.Now().Add(alertWriteTimeout), func() {
 			p.writeStatus(w, r, http.StatusForbidden, "the entries changed while the tunnel was admitted")
@@ -196,9 +196,9 @@ func (p *Proxy) openTunnel(ctx context.Context, w http.ResponseWriter, r *http.R
 		// The close of the tunnel and the client leaving its request end the wait for the
 		// SETTINGS.
 		capsules := peerWithoutDatagrams(ctx, r.Context(), w)
-		if c := tun.sess.end.first(); r.Context().Err() != nil && c != causeClosed && c != causeCut {
-			// The client left, a failed end through the closer, I1. A tunnel that Session.Close
-			// or the cut ended is accepted first, docs/lifecycle.md End forms.
+		if c := tun.sess.end.first(); r.Context().Err() != nil && c != causeClosed && c != causeProxyClose {
+			// The client left, a failed end through the closer. A tunnel that Session.Close or the close
+			// ended is accepted first.
 			tun.noSender()
 			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
 			abortWith(w, r, http3.ErrCodeRequestCanceled)
@@ -250,7 +250,7 @@ func (p *Proxy) openTunnel(ctx context.Context, w http.ResponseWriter, r *http.R
 		pipe := newSocketCapsulePipe(client, brw.Reader)
 		tun.accept(pipe)
 		if err := writeConnectUDPUpgrade(brw); err != nil {
-			// The client did not get its acceptance, a failed end of its socket, I1.
+			// The client did not get its acceptance, a failed end of its socket.
 			tun.noSender()
 			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
 			pipe.fail()
@@ -429,7 +429,7 @@ type connectUDPTunnel struct {
 	// closed refuses datagrams that reach the demultiplexer after the tunnel ended, so a
 	// datagram in flight cannot recreate the flow the close removed.
 	closed atomic.Bool
-	// refusing refuses a new inner unit once the end of the tunnel began, I3, while the inner
+	// refusing refuses a new inner unit once the end of the tunnel began, while the inner
 	// units already placed still receive their packets until they ended.
 	refusing atomic.Bool
 	// failed is set when the tunnel ends with its failed end, which the sender gives its stream.
@@ -478,7 +478,7 @@ func (t *connectUDPTunnel) accept(pipe tunnelPipe) {
 	t.answer()
 }
 
-// refuse begins the end of the tunnel for its inner units, I3.
+// refuse begins the end of the tunnel for its inner units.
 func (t *connectUDPTunnel) refuse() {
 	if !t.refusing.Swap(true) {
 		close(t.refused)
@@ -487,10 +487,9 @@ func (t *connectUDPTunnel) refuse() {
 
 // streamFailed reports whether the peer reset the stream of the tunnel or broke its framing, on
 // HTTP/2 and HTTP/3, waiting until deadline for the read of the stream the end of its connection
-// ends. A read still running at deadline gives the failed end, I4.
+// ends. A read still running at deadline gives the failed end.
 func (t *connectUDPTunnel) streamFailed(deadline time.Time) bool {
-	// The end of the tunnel began, so the read drains the stream without opening an inner unit,
-	// I3.
+	// The end of the tunnel began, so the read drains the stream without opening an inner unit.
 	t.refuse()
 	pipe := t.pipe.Load()
 	if pipe == nil {
@@ -521,7 +520,7 @@ func (t *connectUDPTunnel) peerEnded(err error) {
 		c = causePeerFailed
 		if endedWithConn(err) {
 			if carried, ok := t.sess.carrierEnd(); ok {
-				// The stream ended with its connection, which gives its cause, I3.
+				// The stream ended with its connection, which gives its cause.
 				c = carried
 			}
 		}
@@ -548,7 +547,7 @@ func (t *connectUDPTunnel) serve(ctx context.Context, pipe tunnelPipe) {
 		if err != nil {
 			t.readErr = err
 			close(t.readEnd)
-			// A tunnel runs no handler, so a peer end of its stream runs its closer, I1.
+			// A tunnel runs no handler, so a peer end of its stream runs its closer.
 			t.peerEnded(err)
 			break
 		}
@@ -654,7 +653,7 @@ func (t *connectUDPTunnel) Close() error { return t.closeBy(time.Now().Add(alert
 func (t *connectUDPTunnel) closeBy(deadline time.Time) error { return t.endBy(causeClosed, deadline) }
 
 // endBy ends the tunnel with the forms c gives, returning once the stream ended. A stream still
-// ending at deadline gets its failed end, I4.
+// ending at deadline gets its failed end.
 func (t *connectUDPTunnel) endBy(c cause, deadline time.Time) error {
 	t.deadline.CompareAndSwap(0, deadline.UnixNano())
 	t.closeInner(c, deadline)
@@ -687,7 +686,7 @@ func (t *connectUDPTunnel) endBy(c cause, deadline time.Time) error {
 }
 
 // closeInner runs the closer of every session the tunnel carries, as the closer of any carrier
-// does, I3.
+// does.
 func (t *connectUDPTunnel) closeInner(c cause, deadline time.Time) {
 	d := t.d
 	d.mu.Lock()
@@ -784,8 +783,8 @@ func (t *connectUDPTunnel) closeWith(failed bool) {
 			}
 		}
 		for _, r := range pending {
-			// Pending, CONNECTION_REFUSED, docs/lifecycle.md End forms, queued before the end of
-			// the stream as the CONNECTION_CLOSE of the others.
+			// Pending, CONNECTION_REFUSED, queued before the end of the stream as the CONNECTION_CLOSE of
+			// the others.
 			d.sendRefusal(r.client, r.conn, quic.ConnectionRefused)
 		}
 		for _, s := range sockets {
@@ -815,12 +814,12 @@ func (ic innerConn) inFlight(requests *requestList) bool {
 	return (ic.legs != nil && ic.legs.streams.Load() > 0) || (ic.sess != nil && requests.hasOf(ic.sess))
 }
 
-// publishTunnel places the tunnel's flow in the demultiplexer, inside the draining critical
-// section, so a shutdown either refuses it or finds it.
+// publishTunnel places the tunnel's flow in the demultiplexer, inside the critical section of
+// shuttingDown, so a shutdown either refuses it or finds it.
 func (d *quicDemux) publishTunnel(t *connectUDPTunnel) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// A tunnel reaches here only when it arrived before the start of a drain.
+	// A tunnel reaches here only when it arrived before the start of a graceful shutdown.
 	if d.closing.Load() {
 		return false
 	}

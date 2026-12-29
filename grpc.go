@@ -1631,7 +1631,7 @@ func (k *grpcCall) finish(err error) error {
 			_ = c.Close()
 		}
 		if k.h1r.started.Load() {
-			// A body the handler set may ignore its Close. Its reader is left behind after T,
+			// A body the handler set may ignore its Close. Its reader is left behind after alertWriteTimeout,
 			// the connection ending with the call.
 			t := time.NewTimer(alertWriteTimeout)
 			select {

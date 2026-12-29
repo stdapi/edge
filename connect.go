@@ -72,7 +72,7 @@ func (p *Proxy) connectHijack(w http.ResponseWriter, r *http.Request, target Tar
 	sess.remoteAddr, sess.localAddr = front.remoteAddr, front.localAddr
 	sess.identity = identity
 	sess.setDestination(target)
-	// The socket rides what the front connection rides, docs/lifecycle.md Handover.
+	// The socket rides what the front connection rides.
 	sess.carrier = front.carrier
 
 	// A hijacked connection is invisible to http.Server, so only the registry can end it.
@@ -95,7 +95,7 @@ func (p *Proxy) connectHijack(w http.ResponseWriter, r *http.Request, target Tar
 	// Termination answers before reaching the upstream: a handler may serve the whole
 	// exchange locally, and the client needs the connection open to send its ClientHello.
 	if werr := writeRawStatus(brw, http.StatusOK); werr != nil {
-		// The client did not get its acceptance, a failed end of its leg, I1.
+		// The client did not get its acceptance, a failed end of its leg.
 		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
 		return
 	}
@@ -106,8 +106,8 @@ func (p *Proxy) connectHijack(w http.ResponseWriter, r *http.Request, target Tar
 
 // hijackedContext returns the context of a connection taken over after r, the one
 // ConnContext built, which ends when the connection closes. The request context ends at the
-// hijack and would cut a handshake or a dial there. A drain ends neither: the session ends by
-// its peers, its handler or its closer.
+// hijack and would cut a handshake or a dial there. A graceful shutdown ends neither: the session
+// ends by its peers, its handler or its closer.
 func (p *Proxy) hijackedContext(r *http.Request) (context.Context, context.CancelFunc) {
 	base := context.WithoutCancel(r.Context())
 	if s := sessionFromRequest(r); s != nil {
@@ -122,17 +122,17 @@ func (p *Proxy) connectStream(w http.ResponseWriter, r *http.Request, target Tar
 	front := sessionFromRequest(r)
 	local, remote := front.localAddr, front.remoteAddr
 
-	// The server ends the stream as this handler returns, so the cut waits for the return before
-	// it ends the connection under the stream, I3.
+	// The server ends the stream as this handler returns, so the close waits for the return before
+	// it ends the connection under the stream.
 	p.srv.serving.add()
 	defer p.srv.serving.done()
 
 	stream := newH2Stream(w, r, local, remote)
-	// The session ends through its closer alone, which the end of the request runs, I1.
+	// The session ends through its closer alone, which the end of the request runs.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
 	sess := newSession(p, ctx, nil, target, 0, 0)
-	cut := &streamCut{s: stream, cancel: cancel, sess: sess}
+	closer := &streamCloser{s: stream, cancel: cancel, sess: sess}
 	sess.cancel = cancel
 	sess.localAddr, sess.remoteAddr = local, remote
 	sess.identity = identity
@@ -142,7 +142,7 @@ func (p *Proxy) connectStream(w http.ResponseWriter, r *http.Request, target Tar
 
 	// A refused registration means the proxy is stopping. Returning would let net/http answer
 	// 200 for a connection that is already gone, so the stream is reset instead.
-	if !p.srv.trackRegistered(cut) {
+	if !p.srv.trackRegistered(closer) {
 		stream.Abort()
 		panic(http.ErrAbortHandler)
 	}
@@ -153,7 +153,7 @@ func (p *Proxy) connectStream(w http.ResponseWriter, r *http.Request, target Tar
 			stream.Abort()
 		}
 		stream.finish()
-		p.srv.untrack(cut)
+		p.srv.untrack(closer)
 		if v != nil {
 			panic(v)
 		}
@@ -163,7 +163,7 @@ func (p *Proxy) connectStream(w http.ResponseWriter, r *http.Request, target Tar
 			panic(http.ErrAbortHandler)
 		}
 	}()
-	if !p.srv.registerSession(sess, cut) {
+	if !p.srv.registerSession(sess, closer) {
 		stream.Abort()
 		return
 	}

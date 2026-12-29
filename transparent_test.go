@@ -1368,7 +1368,7 @@ func TestTransparent_StalledClientHelloIsReset(t *testing.T) {
 	assert.Equal(t, "RST", peerEnd(client, 3*time.Second))
 }
 
-func TestTransparent_ServeConnReturnsErrProxyClosedAfterACut(t *testing.T) {
+func TestTransparent_ServeConnReturnsErrProxyClosedAfterAClose(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -1541,7 +1541,7 @@ func TestServeConn_ReturnsTheFailureOfASessionServedAsHTTP(t *testing.T) {
 	}
 }
 
-func TestServeConn_ResetDuringTheNormalEndOfADrainIsNoFailure(t *testing.T) {
+func TestServeConn_ResetDuringTheNormalEndOfAGracefulShutdownIsNoFailure(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -1556,8 +1556,8 @@ func TestServeConn_ResetDuringTheNormalEndOfADrainIsNoFailure(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	shut := make(chan error, 1)
 	go func() { shut <- p.Shutdown(context.Background()) }()
-	// The drain ends the connection, which began no request, normally, and the client resets
-	// it during the read that follows its close_notify.
+	// The graceful shutdown ends the connection, which began no request, normally, and the client
+	// resets it during the read that follows its close_notify.
 	_ = tc.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, err = tc.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)

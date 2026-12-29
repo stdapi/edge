@@ -584,7 +584,7 @@ func TestQUIC_IncompleteClientHelloIsRefusedAtItsTTL(t *testing.T) {
 	assert.EqualValues(t, quic.ConnectionRefused, wantCloseBack(t, client, a, 5*time.Second))
 }
 
-func TestQUIC_CutRefusesAConnectionStillBeingPlaced(t *testing.T) {
+func TestQUIC_CloseRefusesAConnectionStillBeingPlaced(t *testing.T) {
 	p := testProxy(t)
 	p.MustAdd(h3Authority+"/", okHandler)
 	addr := startQUIC(t, p)
@@ -2018,8 +2018,8 @@ func TestQUIC_ConnectionRefusedAtItsTTLHoldsNoBuffer(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond, "a refused connection keeps its buffers")
 }
 
-func TestQUICDemux_CutRefusesANewConnection(t *testing.T) {
-	for _, phase := range []string{"drain", "cut"} {
+func TestQUICDemux_CloseRefusesANewConnection(t *testing.T) {
+	for _, phase := range []string{"Shutdown", "Close"} {
 		t.Run(phase, func(t *testing.T) {
 			ca, err := GenerateCA()
 			require.NoError(t, err)
@@ -2036,9 +2036,9 @@ func TestQUICDemux_CutRefusesANewConnection(t *testing.T) {
 				}
 				return d != nil
 			}, 5*time.Second, 10*time.Millisecond)
-			if phase == "drain" {
+			if phase == "Shutdown" {
 				d.mu.Lock()
-				d.draining.Store(true)
+				d.shuttingDown.Store(true)
 				d.mu.Unlock()
 			} else {
 				d.refuseNew()
@@ -2130,8 +2130,8 @@ func TestUDPFlow_FlowTakenOffItsClientStaysRegisteredUntilItsCloserEnded(t *test
 	}()
 	time.Sleep(50 * time.Millisecond)
 	own, _ := d.appendSessions(nil, nil)
-	require.Contains(t, own, sess, "the cut misses a flow whose closer runs")
-	require.True(t, d.serving(), "the drain misses a flow whose closer runs")
+	require.Contains(t, own, sess, "the close misses a flow whose closer runs")
+	require.True(t, d.serving(), "the graceful shutdown misses a flow whose closer runs")
 	close(leg.release)
 	<-ended
 	own, _ = d.appendSessions(nil, nil)

@@ -61,9 +61,9 @@ func defaultServerConfig() serverConfig {
 // server owns everything that is not routing: the listeners, the connections accepted on
 // them, and the transports used to reach upstreams.
 type server struct {
-	// cutCtx is the parent of every request context. A cut cancels it with errCut, a drain
-	// does not.
-	cutCtx context.Context
+	// closeCtx is the parent of every request context. A close cancels it with errClosed, a graceful
+	// shutdown does not.
+	closeCtx context.Context
 	// ctx is canceled when the proxy starts closing.
 	ctx context.Context
 	p   *Proxy
@@ -72,7 +72,7 @@ type server struct {
 	// h1, h2 and h3 serve the explicit proxy port over HTTP/1.1, HTTP/2 and QUIC. term and
 	// term2 serve the connections the proxy terminated itself, with origin semantics,
 	// over HTTP/1.1 and HTTP/2. newTerm and newFront2 build a server of the same kind for a
-	// connection that reaches its server once the drain shut it down.
+	// connection that reaches its server once the graceful shutdown shut it down.
 	h1        *http.Server
 	h2        *http.Server
 	h3        *http3.Server
@@ -80,7 +80,7 @@ type server struct {
 	term2     *http.Server
 	newTerm   func(*http.Protocols) *http.Server
 	newFront2 func() *http.Server
-	// late tracks the servers of serveLate, which the cut closes with its own.
+	// late tracks the servers of serveLate, which the close closes with its own.
 	late map[*http.Server]struct{}
 
 	listeners map[*net.Listener]struct{}
@@ -95,13 +95,13 @@ type server struct {
 	// one.
 	fronts map[net.Conn]struct{}
 	// frontSess is the session of each front connection, net.Conn or *quic.Conn, whose closer
-	// the cut runs. dispatching keeps a front connection not yet handed to its server until
+	// the close runs. dispatching keeps a front connection not yet handed to its server until
 	// dispatchFront lets it go and closes its channel: until then its end belongs to
 	// dispatchFront alone.
 	frontSess   map[any]*Session
 	dispatching map[net.Conn]chan struct{}
 	// waiting keeps the front connections until they are handed to their server, and fresh the
-	// terminated HTTP/1.1 connections that have read no byte, which the drain ends.
+	// terminated HTTP/1.1 connections that have read no byte, which the graceful shutdown ends.
 	waiting map[net.Conn]struct{}
 	fresh   sync.Map
 	// quics tracks the QUIC demultiplexers. Their connections own their sessions under a
@@ -110,11 +110,11 @@ type server struct {
 	quics map[*quicDemux]struct{}
 	// tunnels is the demultiplexer the CONNECT-UDP tunnels feed, brought up on the first
 	// tunnel. It has no socket, so one serves the whole proxy.
-	tunnels   *quicDemux
-	cutCancel context.CancelCauseFunc
-	// cutEnded is closed once a cut has ended, whoever started it.
-	cutEnded chan struct{}
-	// frontStage is closed once the front stage of the cut began.
+	tunnels     *quicDemux
+	closeCancel context.CancelCauseFunc
+	// closeEnded is closed once a close has ended, whoever started it.
+	closeEnded chan struct{}
+	// frontStage is closed once the front stage of the close began.
 	frontStage chan struct{}
 	cancel     context.CancelFunc
 	// done is closed once Shutdown or Close has returned, when a front may close the socket
@@ -123,7 +123,7 @@ type server struct {
 	// requests lists the requests in flight.
 	requests *requestList
 	// serving counts the admitted sessions with a handler still running, except those a
-	// Session.Close ended before a cut, and the handlers of the CONNECT and CONNECT-UDP streams
+	// Session.Close ended before a close, and the handlers of the CONNECT and CONNECT-UDP streams
 	// on HTTP/2 and HTTP/3 until they return.
 	serving gauge
 	// tracked counts the connections and the listeners Shutdown waits for, frontsLive the
@@ -133,19 +133,19 @@ type server struct {
 	frontsLive gauge
 	h3Live     gauge
 	doneOne    sync.Once
-	cutOnce    sync.Once
-	// cutStarter records who started the cut, cutByDeadline or cutByClose.
-	cutStarter atomic.Uint32
-	// frontStageBy is the deadline of the front stage of the cut in nanoseconds since the epoch,
-	// zero before it, which the end dispatchFront gives a connection does not pass, I4.
+	closeOnce  sync.Once
+	// closeStarter records who started the close, startedByDeadline or startedByClose.
+	closeStarter atomic.Uint32
+	// frontStageBy is the deadline of the front stage of the close in nanoseconds since the epoch,
+	// zero before it, which the end dispatchFront gives a connection does not pass.
 	frontStageBy atomic.Int64
 
 	mu      sync.Mutex
 	closing atomic.Bool
-	// refusing is set at the start of a cut, cut once it has ended the requests, both guarded by
-	// mu.
-	refusing bool
-	cut      bool
+	// refusing is set at the start of a close, requestsClosed once it has ended the requests, both
+	// guarded by mu.
+	refusing       bool
+	requestsClosed bool
 }
 
 func newServer(p *Proxy) (*server, error) {
@@ -168,14 +168,14 @@ func newServer(p *Proxy) (*server, error) {
 		waiting:     make(map[net.Conn]struct{}),
 		quics:       make(map[*quicDemux]struct{}),
 		done:        make(chan struct{}),
-		cutEnded:    make(chan struct{}),
+		closeEnded:  make(chan struct{}),
 		requests:    newRequestList(),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.cutCtx, s.cutCancel = context.WithCancelCause(context.Background())
-	cutBase := func(net.Listener) context.Context { return s.cutCtx }
+	s.closeCtx, s.closeCancel = context.WithCancelCause(context.Background())
+	requestBase := func(net.Listener) context.Context { return s.closeCtx }
 
-	// HTTP/1.1 and HTTP/2 are served by servers of their own, so the drain disables the
+	// HTTP/1.1 and HTTP/2 are served by servers of their own, so the graceful shutdown disables the
 	// keep-alives of the first and shuts the second down for its GOAWAY. A plaintext HTTP/2
 	// client has no ALPN, so only unencrypted HTTP/2 serves it.
 	http1 := new(http.Protocols)
@@ -203,9 +203,9 @@ func newServer(p *Proxy) (*server, error) {
 			// One value more for the field a schemeConn adds.
 			MaxHeaderValueCount: http.DefaultMaxHeaderValueCount + 1,
 			ErrorLog:            log.New(slogWriter{p.cfg.logger}, "", 0),
-			BaseContext:         cutBase,
+			BaseContext:         requestBase,
 			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-				// The session outlives a cut of the requests. A connection without a wrapper gets no
+				// The session outlives a close of the requests. A connection without a wrapper gets no
 				// cancel, since a cancel nothing ever calls would leak.
 				sctx := context.WithoutCancel(ctx)
 				var cancelRequests context.CancelFunc
@@ -224,7 +224,7 @@ func newServer(p *Proxy) (*server, error) {
 				sess.closer = normalEnd{c}
 				sess.cancelRequests = cancelRequests
 				if cancelRequests != nil {
-					// A session opened on a stream ends with the connection, I3.
+					// A session opened on a stream ends with the connection.
 					sess.streamsCtx = ctx
 				}
 				if sc := cancelConnOf(c); sc != nil {
@@ -232,7 +232,7 @@ func newServer(p *Proxy) (*server, error) {
 				}
 				s.mu.Lock()
 				if _, ok := s.fronts[c]; ok {
-					// The front stage may have ended the connection since it was handed over, I5.
+					// The front stage may have ended the connection since it was handed over.
 					s.frontSess[c] = sess
 				}
 				s.mu.Unlock()
@@ -258,8 +258,8 @@ func newServer(p *Proxy) (*server, error) {
 			sess.tlsState.Store(&state)
 			sess.closer = quicConnEnd{c}
 			s.endIdleH3(ctx, c, sess)
-			// The requests of the connection end with its session, I1, and with the connection.
-			rctx, cancel := context.WithCancel(s.cutChild(ctx))
+			// The requests of the connection end with its session, and with the connection.
+			rctx, cancel := context.WithCancel(s.requestContext(ctx))
 			sess.cancelRequests = cancel
 			sess.streamsCtx = rctx
 			s.mu.Lock()
@@ -287,11 +287,10 @@ func newServer(p *Proxy) (*server, error) {
 			ErrorLog:          log.New(slogWriter{p.cfg.logger}, "", 0),
 			// An OPTIONS * through a tunnel is about the origin, so it is routed like any request.
 			DisableGeneralOptionsHandler: true,
-			BaseContext:                  cutBase,
+			BaseContext:                  requestBase,
 			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 				if sc := servedConnOf(c); sc != nil {
-					// The requests of the connection end with its session, I1, and with the
-					// connection.
+					// The requests of the connection end with its session, and with the connection.
 					rctx, cancel := context.WithCancel(ctx)
 					sc.sess.armRequests(cancel, nil)
 					return context.WithValue(rctx, sessionKey{}, sc.sess)
@@ -337,8 +336,8 @@ func (p *Proxy) Serve(ln net.Listener) error {
 }
 
 func (p *Proxy) serveFront(ln net.Listener) error {
-	// The drain or the cut closes the listener, and so does a failed accept, so the second
-	// close has to report nothing.
+	// The graceful shutdown or the close closes the listener, and so does a failed accept, so the
+	// second close has to report nothing.
 	ln = &onceCloseListener{Listener: ln}
 	if !p.srv.tryTrackListener(&ln) {
 		// As net/http's Serve does.
@@ -386,8 +385,8 @@ func (p *Proxy) serveFront(ln net.Listener) error {
 
 // dispatchFront hands c to the server of its protocol, the ALPN of a TLS connection or the
 // preface of a plaintext one, read under the deadline net/http gives a handshake. An HTTP/2
-// connection that reaches its server once the drain shut it down gets a server of its own, and
-// one decided once a cut started gets its end here.
+// connection that reaches its server once the graceful shutdown shut it down gets a server of its
+// own, and one decided once a close started gets its end here.
 func (p *Proxy) dispatchFront(c net.Conn, q1, q2 *connQueue) {
 	h2, err := p.frontHTTP2(c)
 	sc := schemeConnOf(c)
@@ -410,21 +409,20 @@ func (p *Proxy) dispatchFront(c net.Conn, q1, q2 *connQueue) {
 		}
 		return
 	}
-	// No request arrived within the read header timeout, a failed cause, or within the T the drain
-	// gives a connection to begin one, or the cut started, a normal end each. The connection stays
-	// registered until its end returned, I5.
+	// No request arrived within the read header timeout, a failed cause, or within the time
+	// the graceful shutdown gives a connection to begin one, or the close started, a normal end each. The connection stays registered until its end returned.
 	if sc != nil {
 		sc.beginEnd()
 	}
 	switch {
 	case errors.Is(err, errReadHeaderTimeout):
 		abortBy(c, p.srv.frontEndBy())
-	case p.srv.cutting():
+	case p.srv.closeStarted():
 		// The front connections end in the front stage, once the units ended.
 		<-p.srv.frontStage
 		closeNormallyBy(c, p.srv.frontEndBy())
 	case p.srv.closing.Load():
-		p.srv.endDrained(c)
+		p.srv.endWithoutRequest(c)
 	default:
 		abortBy(c, p.srv.frontEndBy())
 	}
@@ -439,8 +437,8 @@ func (p *Proxy) frontHTTP2(c net.Conn) (h2 bool, err error) {
 	}
 	defer func() {
 		if isTimeout(err) && !header.IsZero() && !time.Now().Before(header) {
-			// The read header timeout expired, and not the T of the drain, which endWaiting
-			// may have set since.
+			// The read header timeout expired, and not the deadline of the graceful shutdown, which
+			// endWaiting may have set since.
 			err = fmt.Errorf("%w: %w", errReadHeaderTimeout, err)
 		}
 	}()
@@ -448,8 +446,8 @@ func (p *Proxy) frontHTTP2(c net.Conn) (h2 bool, err error) {
 		HandshakeContext(context.Context) error
 	})
 	sc := schemeConnOf(c)
-	// Under the lock of endWaiting, so a drain that starts meanwhile cannot have its deadline
-	// replaced.
+	// Under the lock of endWaiting, so a graceful shutdown that starts meanwhile cannot have its
+	// deadline replaced.
 	p.srv.mu.Lock()
 	if !header.IsZero() {
 		// The read header timeout bounds the handshake and the first request header, and the
@@ -463,11 +461,11 @@ func (p *Proxy) frontHTTP2(c net.Conn) (h2 bool, err error) {
 		// A plaintext connection reaches its server at its accept.
 		p.reachedLocked(c, sc, header, false)
 	} else if header.IsZero() && p.srv.closing.Load() {
-		// The drain bounds a handshake that no read header timeout bounds, as drainBy does.
+		// The graceful shutdown bounds a handshake that no read header timeout bounds, as shutdownBy does.
 		_ = c.SetDeadline(time.Now().Add(alertWriteTimeout))
 	}
 	p.srv.mu.Unlock()
-	// Off the waits first, so the drain sets no deadline past the reset.
+	// Off the waits first, so the graceful shutdown sets no deadline past the reset.
 	defer func() {
 		p.srv.served(c)
 		_ = c.SetDeadline(time.Time{})
@@ -476,7 +474,7 @@ func (p *Proxy) frontHTTP2(c net.Conn) (h2 bool, err error) {
 		if err := hs.HandshakeContext(context.Background()); err != nil {
 			return false, err
 		}
-		// Read before the lock, so a handshake still running blocks no drain.
+		// Read before the lock, so a handshake still running blocks no graceful shutdown.
 		cs, ok := c.(connectionStater)
 		h2 := ok && cs.ConnectionState().NegotiatedProtocol == "h2"
 		p.srv.mu.Lock()
@@ -489,9 +487,9 @@ func (p *Proxy) frontHTTP2(c net.Conn) (h2 bool, err error) {
 	return false, nil
 }
 
-// reachedLocked records that c reached its server, past which the drain bounds the wait for its
-// first request, and gives it T from here when the drain already started, docs/lifecycle.md The
-// drain. It runs under the server lock, which endWaiting takes.
+// reachedLocked records that c reached its server, past which the graceful shutdown bounds the
+// wait for its first request, and gives it alertWriteTimeout from here when the graceful shutdown
+// already started. It runs under the server lock, which endWaiting takes.
 func (p *Proxy) reachedLocked(c net.Conn, sc *schemeConn, header time.Time, h2 bool) {
 	if sc != nil {
 		sc.markReached(p.srv.closing.Load(), h2)
@@ -505,11 +503,11 @@ func (p *Proxy) reachedLocked(c net.Conn, sc *schemeConn, header time.Time, h2 b
 	}
 }
 
-// endDrained gives c, a front connection the drain ends before it began a request, its normal
-// end. A TLS connection that negotiated h2 gets an empty SETTINGS and a GOAWAY first, what the
-// client sends before it read them is discarded, and its normal end follows within T,
-// docs/lifecycle.md The drain.
-func (s *server) endDrained(c net.Conn) {
+// endWithoutRequest gives c, a front connection the graceful shutdown ends before it began a
+// request, its normal end. A TLS connection that negotiated h2 gets an empty SETTINGS and a
+// GOAWAY first, what the client sends before it read them is discarded, and its normal end
+// follows within alertWriteTimeout.
+func (s *server) endWithoutRequest(c net.Conn) {
 	sc := schemeConnOf(c)
 	cs, ok := c.(connectionStater)
 	if sc != nil && ok {
@@ -526,8 +524,8 @@ func (s *server) endDrained(c net.Conn) {
 	closeNormallyBy(c, s.frontEndBy())
 }
 
-// frontEndBy is the deadline of an end dispatchFront begins now, T from now, or the deadline of
-// the front stage of the cut when that one comes first, I4.
+// frontEndBy is the deadline of an end dispatchFront begins now, alertWriteTimeout from now, or
+// the deadline of the front stage of the close when that one comes first.
 func (s *server) frontEndBy() time.Time {
 	deadline := time.Now().Add(alertWriteTimeout)
 	if n := s.frontStageBy.Load(); n != 0 && n < deadline.UnixNano() {
@@ -537,7 +535,7 @@ func (s *server) frontEndBy() time.Time {
 }
 
 // serveLate serves c on a server of its own, shut down once it has the connection, which writes
-// its GOAWAY. Once a cut started it leaves c to the front stage.
+// its GOAWAY. Once a close started it leaves c to the front stage.
 func (p *Proxy) serveLate(c net.Conn) {
 	srv := p.srv.newFront2()
 	p.srv.mu.Lock()
@@ -558,9 +556,10 @@ func (p *Proxy) serveLate(c net.Conn) {
 	_ = srv.Serve(q)
 }
 
-// shutdownOnceServing shuts srv, the server of one connection, down at its first request, T after
-// the HTTP/2 server registered the connection, which it has once the connection is idle or active,
-// or at its close. Its GOAWAY then lets in the requests read by then.
+// shutdownOnceServing shuts srv, the server of one connection, down at its first request,
+// alertWriteTimeout after the HTTP/2 server registered the connection, which it has once the
+// connection is idle or active, or at its close. Its GOAWAY then lets in the requests read by
+// then.
 func shutdownOnceServing(srv *http.Server) {
 	var once sync.Once
 	shutdown := func() { once.Do(func() { go func() { _ = srv.Shutdown(context.Background()) }() }) }
@@ -641,8 +640,8 @@ func (p *Proxy) ListenAndServeQUIC(addr string, cert tls.Certificate) error {
 // [Proxy.Shutdown] or [Proxy.Close] has begun, the returned error is [ErrProxyClosed], once pc
 // is closed.
 func (p *Proxy) ServeQUIC(pc net.PacketConn, cert tls.Certificate) error {
-	// During the drain the listener stays open and refuses each new connection with
-	// CONNECTION_REFUSED, until the start of the cut closes it.
+	// During the graceful shutdown the listener stays open and refuses each new connection with
+	// CONNECTION_REFUSED, until the start of the close closes it.
 	tr := &quic.Transport{Conn: pc, ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
 		// Under the lock beginClose sets closing under, so a connection either is refused or
 		// is counted before Shutdown reads the count.
@@ -686,7 +685,7 @@ func (p *Proxy) ServeQUIC(pc net.PacketConn, cert tls.Certificate) error {
 		return err
 	}
 
-	// The front is closed in the front stage of the cut, or at the end of the drain.
+	// The front is closed in the front stage of the close, or at the end of the graceful shutdown.
 	<-front.closed
 	p.srv.untrackFront(front)
 	return ErrProxyClosed
@@ -722,11 +721,11 @@ func h3Trace(ctx context.Context, _ bool, _ quic.ConnectionID) qlogwriter.Trace 
 	return nil
 }
 
-// quicFront records the connections accepted on an HTTP/3 front, so a cut closes them with
+// quicFront records the connections accepted on an HTTP/3 front, so a close closes them with
 // a CONNECTION_CLOSE before the transport under them.
 type quicFront struct {
 	// late returns a server of its own for a connection that reaches the shared one after the
-	// start of the drain, nil once a cut started.
+	// start of the graceful shutdown, nil once a close started.
 	late   func() *http3.Server
 	logger *slog.Logger
 	own    *ownSockets
@@ -737,7 +736,7 @@ type quicFront struct {
 	pc     net.PacketConn
 	// closed is closed once Close has ended the connections, the transport and the socket.
 	closed chan struct{}
-	// stopAccept ends the accept loop at the start of the cut.
+	// stopAccept ends the accept loop at the start of the close.
 	stopAccept context.CancelFunc
 	mu         sync.Mutex
 	closeOnce  sync.Once
@@ -745,7 +744,7 @@ type quicFront struct {
 
 // accept serves each connection accepted on ln on a goroutine of its own until ctx ends,
 // and returns the error Accept ended on. ServeListener would return only through
-// http3.Server.Close or Shutdown, and a cut calls neither.
+// http3.Server.Close or Shutdown, and a close calls neither.
 func (f *quicFront) accept(ctx context.Context, ln *quic.Listener, h3 *http3.Server) error {
 	for {
 		c, err := ln.Accept(ctx)
@@ -771,7 +770,7 @@ func (f *quicFront) accept(ctx context.Context, ln *quic.Listener, h3 *http3.Ser
 func (f *quicFront) serve(h3 *http3.Server, c *quic.Conn) {
 	err := h3.ServeQUICConn(c)
 	if errors.Is(err, http.ErrServerClosed) && c.Context().Err() == nil && f.late != nil {
-		// The drain shut the server down before it had the connection.
+		// The graceful shutdown shut the server down before it had the connection.
 		if late := f.late(); late != nil {
 			err = late.ServeQUICConn(c)
 		}
@@ -809,7 +808,7 @@ func (f *quicFront) Close() error {
 		for _, c := range conns {
 			if sess := f.sessOf(c); sess != nil {
 				// The closer gives a connection with a request still in flight its failed end.
-				wg.Go(func() { _ = sess.endBy(causeCut, time.Now().Add(alertWriteTimeout)) })
+				wg.Go(func() { _ = sess.endBy(causeProxyClose, time.Now().Add(alertWriteTimeout)) })
 				continue
 			}
 			wg.Go(func() { _ = closeNoError(c) })
@@ -823,14 +822,14 @@ func (f *quicFront) Close() error {
 }
 
 // Shutdown stops accepting new connections, then waits for the requests in flight to finish.
-// The servers drain together: idle HTTP/1.1 connections are closed, HTTP/2 and HTTP/3
+// The servers shut down together: idle HTTP/1.1 connections are closed, HTTP/2 and HTTP/3
 // connections are told with a GOAWAY, and every request already started runs to completion.
 // A handler serving a whole connection, a stream or a datagram flow, ends when its peers do,
-// so it is waited on until ctx is done and cut then, along with anything else still open.
-// Shutdown returns once that cut has ended. Without a deadline on ctx, Shutdown waits
+// so it is waited on until ctx is done and closed then, along with anything else still open.
+// Shutdown returns once that close has ended. Without a deadline on ctx, Shutdown waits
 // indefinitely. After Shutdown or Close has returned, a further Shutdown returns nil at once.
 func (p *Proxy) Shutdown(ctx context.Context) error {
-	// A cut that has ended left nothing to drain.
+	// A close that has ended left nothing to shut down.
 	select {
 	case <-p.srv.done:
 		return nil
@@ -841,59 +840,59 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 
 	err := p.srv.closeListeners()
 	if first {
-		// The drain takes its deadline once.
+		// The graceful shutdown takes its deadline once.
 		p.srv.endWaiting()
 	}
 
-	// Past the deadline, whatever draining could not end is cut: streams, upgraded pipes, and
-	// connections still handshaking. Cutting them is what unblocks the waits below.
-	stop := context.AfterFunc(ctx, func() { p.srv.cutBy(cutByDeadline) })
+	// Past the deadline, whatever is still open is closed: streams, upgraded pipes, and
+	// connections still handshaking. Closing them is what unblocks the waits below.
+	stop := context.AfterFunc(ctx, func() { p.srv.startClose(startedByDeadline) })
 
 	p.srv.mu.Lock()
 	demuxes := slices.Collect(maps.Keys(p.srv.quics))
 	p.srv.mu.Unlock()
 
-	// The planes drain together. An intercepted connection carried on a CONNECT stream of
-	// the front server only ends once the terminating server drains it, so draining one
+	// The planes shut down together. An intercepted connection carried on a CONNECT stream of
+	// the front server only ends once the terminating server ends it, so shutting down one
 	// server after the other would hold the first open until the deadline.
-	// HTTP/1.1 drains with its keep-alives disabled: net/http drops a request it reads after
-	// Shutdown. HTTP/2 drains under Shutdown, which writes the GOAWAY.
+	// HTTP/1.1 shuts down with its keep-alives disabled: net/http drops a request it reads after
+	// Shutdown. HTTP/2 ends under Shutdown, which writes the GOAWAY.
 	p.srv.h1.SetKeepAlivesEnabled(false)
 	p.srv.term.SetKeepAlivesEnabled(false)
 	errs := make([]error, 4+len(demuxes))
-	var drains sync.WaitGroup
-	drains.Go(func() { errs[0] = p.srv.h2.Shutdown(ctx) })
-	// quic-go closes every connection once the context of its Shutdown ends, before the cut
-	// has ended their requests, so the cut ends them instead.
-	drains.Go(func() { errs[1] = p.srv.h3.Shutdown(context.WithoutCancel(ctx)) })
-	drains.Go(func() { errs[2] = p.srv.term2.Shutdown(ctx) })
-	drains.Go(func() { errs[3] = p.srv.frontsLive.waitCtx(ctx) })
+	var stops sync.WaitGroup
+	stops.Go(func() { errs[0] = p.srv.h2.Shutdown(ctx) })
+	// quic-go closes every connection once the context of its Shutdown ends, before the close
+	// has ended their requests, so the close ends them instead.
+	stops.Go(func() { errs[1] = p.srv.h3.Shutdown(context.WithoutCancel(ctx)) })
+	stops.Go(func() { errs[2] = p.srv.term2.Shutdown(ctx) })
+	stops.Go(func() { errs[3] = p.srv.frontsLive.waitCtx(ctx) })
 	for i, d := range demuxes {
-		drains.Go(func() { errs[4+i] = d.shutdown(ctx) })
+		stops.Go(func() { errs[4+i] = d.shutdown(ctx) })
 	}
 
-	// Each drain bounds itself by ctx, but no close can force a handler to return. The waits
-	// are raced against the deadline, and past it Shutdown returns once the cut has ended,
+	// Each shutdown bounds itself by ctx, but no close can force a handler to return. The waits
+	// are raced against the deadline, and past it Shutdown returns once the close has ended,
 	// leaving a handler that ignores its context to unwind behind it.
-	drained := make(chan struct{})
-	go func() { drains.Wait(); close(drained) }()
+	stopped := make(chan struct{})
+	go func() { stops.Wait(); close(stopped) }()
 	select {
-	case <-drained:
+	case <-stopped:
 	case <-ctx.Done():
-		// The drains may still be writing errs, so it is not read; the deadline is the
+		// The shutdowns may still be writing errs, so it is not read; the deadline is the
 		// whole report.
-		p.srv.cutBy(cutByDeadline)
+		p.srv.startClose(startedByDeadline)
 		p.srv.fwd.close()
-		return errors.Join(err, p.srv.cutError(ctx))
-	case <-p.srv.cutEnded:
-		// A Close or the deadline cut the drain, and a handler that ignores its context is not
-		// waited for.
+		return errors.Join(err, p.srv.closeError(ctx))
+	case <-p.srv.closeEnded:
+		// A Close or the deadline ended the graceful shutdown, and a handler that ignores its context
+		// is not waited for.
 		p.srv.fwd.close()
-		return errors.Join(err, p.srv.cutError(ctx))
+		return errors.Join(err, p.srv.closeError(ctx))
 	}
 
-	// Every drain that ran into the deadline reports it; the deadline is one fact and it is
-	// reported once, on the paths that know it cut something.
+	// Every shutdown that ran into the deadline reports it; the deadline is one fact and it is
+	// reported once, on the paths that know it closed something.
 	for i, e := range errs {
 		if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
 			errs[i] = nil
@@ -917,24 +916,24 @@ wait:
 		}
 		select {
 		case <-zero:
-		case <-p.srv.cutEnded:
-			err = errors.Join(err, p.srv.cutError(ctx))
+		case <-p.srv.closeEnded:
+			err = errors.Join(err, p.srv.closeError(ctx))
 			break wait
 		case <-ctx.Done():
-			err = errors.Join(err, p.srv.cutError(ctx))
+			err = errors.Join(err, p.srv.closeError(ctx))
 			break wait
 		}
 	}
-	// A cut that the deadline or Close started ends before Shutdown returns. A drain that
+	// A close that the deadline or Close started ends before Shutdown returns. A graceful shutdown that
 	// ended ends the pools and the sockets itself. A deadline seen first by the wait above may
-	// stop the AfterFunc before it ran, and still cuts.
-	if !stop() || p.srv.cutCtx.Err() != nil || ctx.Err() != nil {
-		p.srv.cutBy(cutByDeadline)
+	// stop the AfterFunc before it ran, and still closes.
+	if !stop() || p.srv.closeCtx.Err() != nil || ctx.Err() != nil {
+		p.srv.startClose(startedByDeadline)
 		if !errors.Is(err, ErrProxyClosed) && ctx.Err() == nil {
 			err = errors.Join(err, ErrProxyClosed)
 		}
 	} else {
-		// The pools end, then the UDP sockets close, docs/lifecycle.md Drain.
+		// The pools end, then the UDP sockets close.
 		p.srv.fwd.close()
 		p.srv.closeQUICFronts()
 		p.srv.closeHTTPServers()
@@ -944,16 +943,16 @@ wait:
 	return err
 }
 
-// cutError is the error a Shutdown reports for a cut: its context's error when that context
+// closeError is the error a Shutdown reports for a close: its context's error when that context
 // started it, ErrProxyClosed when Close did.
-func (s *server) cutError(ctx context.Context) error {
-	if err := ctx.Err(); err != nil && s.cutStarter.Load() != cutByClose {
+func (s *server) closeError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil && s.closeStarter.Load() != startedByClose {
 		return err
 	}
 	return ErrProxyClosed
 }
 
-// closeQUICFronts closes the HTTP/3 fronts and the demultiplexers at the end of a drain.
+// closeQUICFronts closes the HTTP/3 fronts and the demultiplexers at the end of a graceful shutdown.
 func (s *server) closeQUICFronts() {
 	s.mu.Lock()
 	carriers := make([]io.Closer, 0, 2)
@@ -971,7 +970,7 @@ func (s *server) closeQUICFronts() {
 	wg.Wait()
 }
 
-// stopQUICFronts is the start of the cut for the HTTP/3 fronts: their listeners close, refusing a
+// stopQUICFronts is the start of the close for the HTTP/3 fronts: their listeners close, refusing a
 // connection in its handshake.
 func (s *server) stopQUICFronts() {
 	s.mu.Lock()
@@ -989,10 +988,10 @@ func (s *server) stopQUICFronts() {
 func (p *Proxy) Close() error {
 	p.srv.beginClose()
 	defer p.srv.endClose()
-	// The cut comes first and covers the HTTP/3 fronts. http3.Server.Close waits for every
+	// The close comes first and covers the HTTP/3 fronts. http3.Server.Close waits for every
 	// handler, and http.Server.Close closes its connections one after the other.
 	err := p.srv.closeListeners()
-	p.srv.cutBy(cutByClose)
+	p.srv.startClose(startedByClose)
 	err = errors.Join(err, p.srv.h1.Close(), p.srv.h2.Close(), p.srv.term.Close(), p.srv.term2.Close())
 	p.srv.fwd.close()
 	return err
@@ -1125,9 +1124,9 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request) (string, bo
 	return "", false
 }
 
-// refuseNewSession answers 503 to a request that arrived after the start of a drain and would
-// register a session: a CONNECT, or an upgrade other than h2c. The answer ends an HTTP/1.1
-// connection.
+// refuseNewSession answers 503 to a request that arrived after the start of a graceful shutdown
+// and would register a session: a CONNECT, or an upgrade other than h2c. The answer ends an
+// HTTP/1.1 connection.
 func (p *Proxy) refuseNewSession(w http.ResponseWriter, r *http.Request) bool {
 	if !p.srv.closing.Load() {
 		return false
@@ -1135,7 +1134,7 @@ func (p *Proxy) refuseNewSession(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodConnect && !isUpgrade(r) {
 		return false
 	}
-	p.writeStatus(w, r, http.StatusServiceUnavailable, "the proxy is draining, a new session is refused")
+	p.writeStatus(w, r, http.StatusServiceUnavailable, "the proxy is shutting down, a new session is refused")
 	return true
 }
 
@@ -1146,8 +1145,9 @@ func isUpgrade(r *http.Request) bool {
 	return upgrade != "" && !strings.EqualFold(upgrade, "h2c")
 }
 
-// cutting reports whether a cut has started.
-func (s *server) cutting() bool {
+// closeStarted reports whether the close has started, by Close or by a Shutdown whose context
+// ended.
+func (s *server) closeStarted() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.refusing
@@ -1157,8 +1157,8 @@ func (s *server) cutting() bool {
 // request, so the client reads the status and nothing else. On HTTP/1.1, a 400 and a refused
 // CONNECT or upgrade end the connection before its next bytes, which may not be a request.
 func (p *Proxy) writeStatus(w http.ResponseWriter, r *http.Request, code int, reason string) {
-	if p.srv.cutting() {
-		// A cut ends a request with its failed end and no status the proxy writes, I2.
+	if p.srv.closeStarted() {
+		// A close ends a request with its failed end and no status the proxy writes.
 		abortWith(w, r, http3.ErrCodeRequestCanceled)
 	}
 	if r.ProtoMajor == 1 && (code == http.StatusBadRequest || r.Method == http.MethodConnect || isUpgrade(r)) {
@@ -1224,17 +1224,18 @@ func (p *Proxy) logf(ctx context.Context, level slog.Level, msg string, sess *Se
 }
 
 // lateH3 is a server of its own for an HTTP/3 front connection that reaches the shared server
-// after the start of the drain, nil once a cut started.
+// after the start of the graceful shutdown, nil once a close started.
 func (s *server) lateH3() *http3.Server {
-	if s.cutting() {
+	if s.closeStarted() {
 		return nil
 	}
 	return newLateH3(s.h3)
 }
 
 // newLateH3 is a server of its own for one connection that reaches shared after the start of
-// the drain. It shuts down at the first request or T after the connection, so its GOAWAY lets
-// in the requests read by then, as the drained server let in those read before its own.
+// the graceful shutdown. It shuts down at the first request or alertWriteTimeout after the
+// connection, so its GOAWAY lets in the requests read by then, as the shared server let in those
+// read before its own.
 func newLateH3(shared *http3.Server) *http3.Server {
 	late := &http3.Server{
 		EnableDatagrams: shared.EnableDatagrams,
@@ -1267,9 +1268,9 @@ type lateGoAwayKey struct{}
 
 // endIdleH3 ends qc, the HTTP/3 connection of sess, through the closer of sess once the proxy
 // stops and the connection has no request and no session on it. quic-go reports neither its
-// GOAWAY nor the streams it accepted, so the check runs every T from T after the start, and T
-// after the GOAWAY of a late server, ctx being the context its ConnContext was given. That
-// leaves a request accepted before the GOAWAY T to reach its handler.
+// GOAWAY nor the streams it accepted, so the check runs every alertWriteTimeout from its start, and
+// alertWriteTimeout after the GOAWAY of a late server, ctx being the context its ConnContext was
+// given. That leaves a request accepted before the GOAWAY that long to reach its handler.
 func (s *server) endIdleH3(ctx context.Context, qc *quic.Conn, sess *Session) {
 	goAway, _ := ctx.Value(lateGoAwayKey{}).(*atomic.Int64)
 	stop := context.AfterFunc(s.ctx, func() {
@@ -1318,7 +1319,7 @@ func (s *server) beginClose() bool {
 	return first
 }
 
-// endClose marks the shutdown as over, drained or cut at the deadline.
+// endClose marks the shutdown as over, complete or closed at the deadline.
 func (s *server) endClose() {
 	s.doneOne.Do(func() { close(s.done) })
 }
@@ -1338,7 +1339,7 @@ func (s *server) tryTrack(c io.Closer) bool {
 }
 
 // trackRegistered is [server.tryTrack] for the socket or stream of a session that arrived
-// before the start of a drain, refused only once a cut has started.
+// before the start of a graceful shutdown, refused only once a close has started.
 func (s *server) trackRegistered(c io.Closer) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1358,7 +1359,7 @@ func (s *server) untrack(c io.Closer) {
 }
 
 // tryTrackListener is [server.tryTrack] for the listeners the proxy accepts on itself, which
-// live in a registry of their own because a shutdown closes them first, before any draining.
+// live in a registry of their own because a shutdown closes them first, before any wait.
 func (s *server) tryTrackListener(ln *net.Listener) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1379,8 +1380,9 @@ func (s *server) untrackListener(ln *net.Listener) {
 
 // tryTrackDemux is [server.tryTrack] for a QUIC demultiplexer, which enters both registries
 // in one critical section so a shutdown cannot see one without the other: missing quics
-// would skip the drain, missing active would skip the cut at the deadline. It takes no token
-// of tracked: the drain waits for what the demultiplexer serves, and its end closes it.
+// would skip the graceful shutdown, missing active would skip the close at the deadline. It takes
+// no token of tracked: the graceful shutdown waits for what the demultiplexer serves, and its end
+// closes it.
 func (s *server) tryTrackDemux(d *quicDemux) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1411,8 +1413,8 @@ func (s *server) untrackFront(f *quicFront) {
 }
 
 // tunnelDemux returns the demultiplexer the tunnels feed, brought up on first use, also during
-// a drain for a tunnel read before its start. It has no shutdown token, since the end of the
-// drain or the front stage of the cut closes it.
+// a graceful shutdown for a tunnel read before its start. It has no shutdown token, since the end
+// of the graceful shutdown or the front stage of the close closes it.
 func (s *server) tunnelDemux() (*quicDemux, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1425,9 +1427,9 @@ func (s *server) tunnelDemux() (*quicDemux, error) {
 			return nil, err
 		}
 		if s.closing.Load() {
-			// Brought up during the drain, it refuses what arrives after the start as the
-			// demultiplexers the drain began with do.
-			d.draining.Store(true)
+			// Brought up during the graceful shutdown, it refuses what arrives after the start as the
+			// demultiplexers the graceful shutdown began with do.
+			d.shuttingDown.Store(true)
 		}
 		s.active[d] = struct{}{}
 		s.quics[d] = struct{}{}
@@ -1444,7 +1446,7 @@ func (s *server) untrackDemux(d *quicDemux) {
 }
 
 // untrackEnded is untrackSession once a closer of sess that began has ended, so the socket that
-// its owner closes next has its closer as its one ender, I1.
+// its owner closes next has its closer as its one ender.
 func (s *server) untrackEnded(sess *Session) {
 	if sess.end.first() != causeNone {
 		<-sess.end.done
@@ -1478,8 +1480,8 @@ func (s *server) endSession(sess *Session) (sessionCloser, []*Session) {
 			carried = append(carried, c)
 		}
 	}
-	// A cut waits only for the handlers of the sessions it closed.
-	release := sess.serving && !s.cut
+	// A close waits only for the handlers of the sessions it closed.
+	release := sess.serving && !s.requestsClosed
 	if release {
 		sess.serving = false
 	}
@@ -1498,7 +1500,7 @@ func (s *server) unlinkLocked(sess *Session) {
 }
 
 // registerSession tracks sess from its registration, pending until admitSession, with closer
-// ending it. It reports false once a cut has started, the caller then giving the session the
+// ending it. It reports false once a close has started, the caller then giving the session the
 // failed end of its protocol.
 func (s *server) registerSession(sess *Session, closer sessionCloser) bool {
 	if sess.cancel == nil {
@@ -1506,7 +1508,7 @@ func (s *server) registerSession(sess *Session, closer sessionCloser) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A carrier whose closer ran collected what it carries already, I3.
+	// A carrier whose closer ran collected what it carries already.
 	if sess.ended || s.refusing || sess.carrier != nil && sess.carrier.ended {
 		return false
 	}
@@ -1567,8 +1569,8 @@ func (s *server) admitSession(sess *Session, closer sessionCloser) error {
 	return ErrConnectionRejected
 }
 
-// errSessionEnded is the admission of a session that a cut or the end of its carrier ended
-// first, which gets the failed end of the cut, docs/lifecycle.md Refusals.
+// errSessionEnded is the admission of a session that a close or the end of its carrier ended
+// first, which gets the failed end of the close.
 var errSessionEnded = errors.New("edge: the session ended before its admission")
 
 // quicConnEnd ends a QUIC connection with the form of its transport.
@@ -1585,7 +1587,7 @@ func (q quicConnEnd) endBy(c cause, _ time.Time) error {
 // replaces with the closer of what serves it.
 func pendingCloser(c sessionCloser) bool {
 	switch c.(type) {
-	case nil, *pendingSocket, *streamCut:
+	case nil, *pendingSocket, *streamCloser:
 		return true
 	}
 	return false
@@ -1622,7 +1624,7 @@ func (s *server) closeListeners() error {
 	return err
 }
 
-var errCut = errors.New("edge: proxy closed")
+var errClosed = errors.New("edge: proxy closed")
 
 // gauge counts units in flight and wakes every caller waiting for none to remain.
 type gauge struct {
@@ -1719,12 +1721,12 @@ type requestList struct {
 }
 
 type requestShard struct {
-	empty chan struct{}
-	head  *request
-	mu    sync.Mutex
-	n     int
-	cut   bool
-	_     [24]byte
+	empty  chan struct{}
+	head   *request
+	mu     sync.Mutex
+	n      int
+	closed bool
+	_      [24]byte
 }
 
 func newRequestList() *requestList {
@@ -1742,7 +1744,7 @@ func (l *requestList) shardOf(sess *Session) *requestShard {
 	return &l.shards[sess.shard]
 }
 
-// begin lists the request r read off w. It returns nil once a cut has started.
+// begin lists the request r read off w. It returns nil once a close has started.
 func (l *requestList) begin(w http.ResponseWriter, r *http.Request) *request {
 	rq := requestPool.Get().(*request)
 	rq.w, rq.sess, rq.proto = w, sessionFromRequest(r), r.ProtoMajor
@@ -1752,7 +1754,7 @@ func (l *requestList) begin(w http.ResponseWriter, r *http.Request) *request {
 	rq.byClose = !r.ProtoAtLeast(1, 1)
 	sh := l.shardOf(rq.sess)
 	sh.mu.Lock()
-	if sh.cut {
+	if sh.closed {
 		sh.mu.Unlock()
 		rq.w, rq.sess = nil, nil
 		requestPool.Put(rq)
@@ -1825,12 +1827,12 @@ func (l *requestList) isClosed(rq *request) bool {
 	return rq.closed.Load()
 }
 
-// cutAll refuses every later request and closes every request listed.
-func (l *requestList) cutAll() {
+// closeAll refuses every later request and closes every request listed.
+func (l *requestList) closeAll() {
 	for i := range l.shards {
 		sh := &l.shards[i]
 		sh.mu.Lock()
-		sh.cut = true
+		sh.closed = true
 		for rq := sh.head; rq != nil; rq = rq.next {
 			rq.close()
 		}
@@ -1894,8 +1896,8 @@ func (l *requestList) wait(expired <-chan struct{}) {
 	}
 }
 
-// close gives the response of rq its failed end, docs/lifecycle.md. A handler still running
-// finds its writes failing.
+// close gives the response of rq its failed end. A handler still running finds its writes
+// failing.
 func (rq *request) close() {
 	rq.closed.Store(true)
 	past := time.Unix(1, 0)
@@ -1916,11 +1918,11 @@ func (rq *request) close() {
 	}
 }
 
-// cutChild returns a child of ctx that a cut cancels with errCut. The HTTP/3 servers derive
-// their request contexts from it, having no BaseContext.
-func (s *server) cutChild(ctx context.Context) context.Context {
+// requestContext returns a child of ctx that a close cancels with errClosed. The HTTP/3 servers
+// derive their request contexts from it, having no BaseContext.
+func (s *server) requestContext(ctx context.Context) context.Context {
 	cctx, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(s.cutCtx, func() { cancel(errCut) })
+	stop := context.AfterFunc(s.closeCtx, func() { cancel(errClosed) })
 	context.AfterFunc(ctx, func() { stop() })
 	return cctx
 }
@@ -1948,25 +1950,26 @@ func expiry() (<-chan struct{}, func() bool) {
 	return expired, t.Stop
 }
 
-// closeActive cuts everything still open in the stages and bounds of docs/lifecycle.md, Cut. A
-// later or concurrent call returns once the first cut has ended.
+// closeActive closes everything still open: the units, then the front connections. Each stage
+// starts once the one before ended, and is bounded by alertWriteTimeout. A later or concurrent
+// call returns once the first close has ended.
 func (s *server) closeActive() {
-	s.cutOnce.Do(s.cutAll)
+	s.closeOnce.Do(s.closeAll)
 }
 
-// Who started the cut.
+// Who started the close.
 const (
-	cutByDeadline uint32 = 1 + iota
-	cutByClose
+	startedByDeadline uint32 = 1 + iota
+	startedByClose
 )
 
-// cutBy records who started the cut unless another did, then joins it.
-func (s *server) cutBy(by uint32) {
-	s.cutStarter.CompareAndSwap(0, by)
+// startClose records who started the close unless another did, then joins it.
+func (s *server) startClose(by uint32) {
+	s.closeStarter.CompareAndSwap(0, by)
 	s.closeActive()
 }
 
-func (s *server) cutAll() {
+func (s *server) closeAll() {
 	s.mu.Lock()
 	s.refusing = true
 	demuxes := make([]*quicDemux, 0, len(s.quics))
@@ -1988,9 +1991,9 @@ func (s *server) cutAll() {
 	go func() { _ = s.term2.Shutdown(done) }()
 	go func() { _ = s.h3.Shutdown(context.Background()) }()
 
-	// The units end first, the requests and the sessions together, so their origin reads a cut
+	// The units end first, the requests and the sessions together, so their origin reads a failure
 	// and a stream is reset or a TLS connection writes its close_notify before the carrier or
-	// the socket under it closes, I3. The cancel of the request contexts runs the closer of a
+	// the socket under it closes. The cancel of the request contexts runs the closer of a
 	// session opened on a stream. Each closer bounds itself.
 	expired, stop := expiry()
 	// The units are listed before the cancel of the requests, which runs the closer of a tunnel
@@ -2000,20 +2003,20 @@ func (s *server) cutAll() {
 	for sess := range s.sessions {
 		sessions = append(sessions, sess)
 	}
-	s.cut = true
+	s.requestsClosed = true
 	s.mu.Unlock()
 	// A demultiplexer lists its sessions under its own lock, never held with the server lock.
-	// The closer of a tunnel ends its units before its stream, I3, and the stage waits for
+	// The closer of a tunnel ends its units before its stream, and the stage waits for
 	// their handlers too.
 	var inner []*Session
 	for _, d := range demuxes {
 		sessions, inner = d.appendSessions(sessions, inner)
 	}
-	s.requests.cutAll()
-	s.cutCancel(errCut)
+	s.requests.closeAll()
+	s.closeCancel(errClosed)
 	var closed sync.WaitGroup
 	for _, c := range sessions {
-		closed.Go(func() { _ = c.endBy(causeCut, time.Now().Add(alertWriteTimeout)) })
+		closed.Go(func() { _ = c.endBy(causeProxyClose, time.Now().Add(alertWriteTimeout)) })
 	}
 	s.requests.wait(expired)
 	s.serving.wait(expired)
@@ -2051,7 +2054,7 @@ func (s *server) cutAll() {
 	for _, o := range dispatched {
 		closed.Go(func() {
 			// Its end belongs to dispatchFront, which the wake hands the connection to unless its
-			// end began, the drain's or the cut's, each bounded by the deadline of the stage. A
+			// end began, the graceful shutdown's or the close's, each bounded by the deadline of the stage. A
 			// socket that ignores its deadlines keeps the wake from its read until that deadline.
 			sc := schemeConnOf(o.c)
 			sc.wake()
@@ -2063,10 +2066,10 @@ func (s *server) cutAll() {
 	}
 	for i, c := range fronts {
 		// A handler that ignores its cancel keeps net/http from reporting the close, and the
-		// registry is empty once the stage ended, I5.
+		// registry is empty once the stage ended.
 		if sess := frontSess[i]; sess != nil {
 			closed.Go(func() {
-				_ = sess.endBy(causeCut, time.Now().Add(alertWriteTimeout))
+				_ = sess.endBy(causeProxyClose, time.Now().Add(alertWriteTimeout))
 				s.removeFront(c)
 			})
 			continue
@@ -2085,7 +2088,7 @@ func (s *server) cutAll() {
 	}
 	closed.Wait()
 	s.closeHTTPServers()
-	close(s.cutEnded)
+	close(s.closeEnded)
 }
 
 // closeHTTPServers ends the HTTP servers once the front stage ended their connections, so they stop
@@ -2120,8 +2123,8 @@ func (s *server) trackFront(c net.Conn, state http.ConnState) {
 }
 
 // takeFront registers owner, what ends the socket of the connection c a handler hijacked, and
-// only then removes c from the fronts, so no drain finds the socket in neither registry, I5. It
-// reports false once a cut has started, c removed all the same.
+// only then removes c from the fronts, so no shutdown finds the socket in neither registry. It
+// reports false once a close has started, c removed all the same.
 func (s *server) takeFront(c net.Conn, owner io.Closer) bool {
 	ok := s.trackRegistered(owner)
 	s.removeFront(c)
@@ -2138,8 +2141,8 @@ func (s *server) trackTerm(c net.Conn, state http.ConnState) {
 }
 
 // addFront records a connection accepted on an explicit front, from its accept to its end or
-// its hijack, so the drain waits for it and the front stage ends it. It reports false once a cut has
-// started.
+// its hijack, so the graceful shutdown waits for it and the front stage ends it. It reports false
+// once a close has started.
 func (s *server) addFront(c net.Conn) bool {
 	s.mu.Lock()
 	if s.refusing {
@@ -2154,7 +2157,7 @@ func (s *server) addFront(c net.Conn) bool {
 	return true
 }
 
-// handOver hands the front connection c to its server, unless a cut started, which refuses it,
+// handOver hands the front connection c to its server, unless a close started, which refuses it,
 // and reports whether it did.
 func (s *server) handOver(c net.Conn) bool {
 	s.mu.Lock()
@@ -2183,8 +2186,8 @@ func (s *server) letGo(c net.Conn) {
 	}
 }
 
-// addFresh records c until it begins a request. Past the start of the drain it ends within T
-// unless it begins one.
+// addFresh records c until it begins a request. Past the start of the graceful shutdown it ends
+// within alertWriteTimeout unless it begins one.
 func (s *server) addFresh(c net.Conn) {
 	s.fresh.Store(c, struct{}{})
 	if s.closing.Load() {
@@ -2196,7 +2199,8 @@ func (s *server) addFresh(c net.Conn) {
 func (s *server) notFresh(c net.Conn) { s.fresh.Delete(c) }
 
 // endFresh gives c the normal end of a session served as HTTP when it has not begun a request,
-// T after the start of the drain gave it to begin one, with no further wait.
+// alertWriteTimeout after the start of the graceful shutdown gave it to begin one, with no
+// further wait.
 func (s *server) endFresh(c net.Conn) {
 	if _, ok := s.fresh.LoadAndDelete(c); ok {
 		closeNormallyBy(c, time.Now().Add(alertWriteTimeout))
@@ -2210,16 +2214,16 @@ func (s *server) served(c net.Conn) {
 	s.mu.Unlock()
 }
 
-// endWaiting is the drain of the front connections that have not begun a request, schemeConn
-// drainBy, and of the terminated HTTP/1.1 connections that have read no byte. The bytes already
-// on their way are still read, except by a TLS connection that reached its server as HTTP/2
-// before the start, which gets its GOAWAY at once.
+// endWaiting is the graceful shutdown of the front connections that have not begun a request,
+// schemeConn shutdownBy, and of the terminated HTTP/1.1 connections that have read no byte. The
+// bytes already on their way are still read, except by a TLS connection that reached its server
+// as HTTP/2 before the start, which gets its GOAWAY at once.
 func (s *server) endWaiting() {
 	deadline := time.Now().Add(alertWriteTimeout)
 	s.mu.Lock()
 	for c := range s.waiting {
 		if sc := schemeConnOf(c); sc != nil {
-			sc.drainBy(c, deadline)
+			sc.shutdownBy(c, deadline)
 		} else {
 			_ = c.SetDeadline(deadline)
 		}
@@ -2324,8 +2328,8 @@ func (w slogWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// startServing counts the handler of sess among those the cut waits for, which an end of sess
-// before the cut releases.
+// startServing counts the handler of sess among those the close waits for, which an end of sess
+// before the close releases.
 func (s *server) startServing(sess *Session) {
 	s.mu.Lock()
 	if !sess.serving && !sess.ended {

@@ -134,7 +134,7 @@ func newDatagramPipe(str h3DatagramStream, capsules bool) *datagramPipe {
 
 // streamFailed reports whether the peer reset the stream or broke its framing, waiting for the
 // read of the stream to end, which the end of its connection makes prompt, until deadline. A read
-// still running at deadline gives the failed end, I4.
+// still running at deadline gives the failed end.
 func (p *datagramPipe) streamFailed(deadline time.Time) bool {
 	if !waitUntil(p.readDone, deadline) {
 		return true
@@ -553,7 +553,7 @@ func (p *capsulePipe) fail() { abort(p.conn) }
 
 // close ends the stream with its half-close first, so an HTTP/2 stream the proxy opened ends
 // with END_STREAM before the reset that stops its peer. A write still pending delays the
-// half-close for T at most.
+// half-close for alertWriteTimeout at most.
 func (p *capsulePipe) close() error { return p.closeBy(time.Now().Add(alertWriteTimeout)) }
 
 func (p *capsulePipe) closeBy(deadline time.Time) error {

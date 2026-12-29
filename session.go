@@ -405,7 +405,7 @@ func (s *Session) ALPN() string {
 	return ""
 }
 
-// Close ends the session at once, without draining, and the requests or streams in flight
+// Close ends the session at once, without waiting, and the requests or streams in flight
 // fail. Once it returns, [Proxy.Sessions] no longer reports the session and its context is
 // done, even while a handler serving it has yet to return. It ends this session, the requests
 // and the sessions on its connection, and nothing else. On the session of a connection to the
@@ -419,7 +419,7 @@ func (s *Session) Close() error {
 	return nil
 }
 
-// endBy ends the session by deadline with the forms c gives, unless an earlier cause did, I1.
+// endBy ends the session by deadline with the forms c gives, unless an earlier cause did.
 // A later call lowers the deadline of the end in progress and returns once it ended.
 func (s *Session) endBy(c cause, deadline time.Time) error { return s.endAfter(c, deadline, nil) }
 
@@ -447,11 +447,11 @@ func (s *Session) endAfter(c cause, deadline time.Time, answer func()) error {
 	c = s.end.first()
 	if c == causeCarrierEnded && (s.inFlight(closer) || streamFailed(closer, s.end.by())) {
 		// A peer end of the carrier fails a unit with a message in flight, and one the peer
-		// reset before it ended the carrier, I3.
+		// reset before it ended the carrier.
 		c = causePeerFailed
 		s.end.cause.Store(uint32(c))
 	}
-	// What the session carries ends before the connection under it, I3, and before the
+	// What the session carries ends before the connection under it, and before the
 	// contexts it derives from are canceled, so a handler returning on its context finds the
 	// cause of the carrier stored.
 	if len(carried) > 0 {
@@ -466,11 +466,11 @@ func (s *Session) endAfter(c cause, deadline time.Time, answer func()) error {
 	if s.Protocol() == HTTP3 && !s.p.srv.requests.waitOf(s, s.end.by()) {
 		// quic-go resets the stream of a request only as its handler returns, so the
 		// connection waits for it, and one still in flight at the deadline gives it its failed
-		// end, docs/lifecycle.md Limits.
+		// end.
 		c = causeTimeout
 	}
 	// The closer comes first, so a handler returning on its context cannot end the stream
-	// cleanly before the cut resets it.
+	// cleanly before the close resets it.
 	if err := closer.endBy(c, s.end.by()); err != nil && !errors.Is(err, net.ErrClosed) {
 		s.closeErr = err
 	}
@@ -518,9 +518,9 @@ func (s *Session) endWith(parent context.Context) func() bool {
 }
 
 // parentOf returns the context the session a request r opens ends with: on HTTP/2 and HTTP/3
-// the context of its connection, a reset of the stream reaching the session as a read, I1.
+// the context of its connection, a reset of the stream reaching the session as a read.
 // net/http cancels the request context at a reset of the stream, and quic-go once the proxy
-// ended the send side of the stream, docs/lifecycle.md Limits.
+// ended the send side of the stream.
 func parentOf(r *http.Request, carrier *Session) context.Context {
 	if r.ProtoMajor >= 2 && carrier != nil && carrier.streamsCtx != nil {
 		return carrier.streamsCtx
@@ -528,13 +528,13 @@ func parentOf(r *http.Request, carrier *Session) context.Context {
 	return r.Context()
 }
 
-// causeOfParent is the cause a session reads in the end of parent: the cut, the cause of its
+// causeOfParent is the cause a session reads in the end of parent: the close, the cause of its
 // carrier once the carrier ended, and otherwise a peer end of the carrier, a failure unless
 // the error that ended parent reads as a clean end.
 func (s *Session) causeOfParent(parent context.Context) cause {
 	err := context.Cause(parent)
-	if errors.Is(err, errCut) {
-		return causeCut
+	if errors.Is(err, errClosed) {
+		return causeProxyClose
 	}
 	if c, ok := s.carrierEnd(); ok {
 		return c
@@ -613,7 +613,7 @@ func waitUntil(done <-chan struct{}, deadline time.Time) bool {
 	}
 }
 
-// carriedCause is the cause a unit gets from the end of its carrier with cause c, I3.
+// carriedCause is the cause a unit gets from the end of its carrier with cause c.
 func carriedCause(c cause) cause {
 	switch c {
 	case causePeer, causeReturned:
@@ -843,18 +843,18 @@ const (
 	causeReturned
 	causeHandlerErr
 	causeClosed
-	causeCut
+	causeProxyClose
 	// causeRefused is a refusal the proxy answered, causeRejected one with no answer.
 	causeRefused
 	causeRejected
-	// causeIdle is a timer the Timers table of docs/lifecycle.md gives as normal.
+	// causeIdle is a timer that ends a unit normally, such as the idle timeout.
 	causeIdle
-	// causeTimeout is a timer that table gives as failed.
+	// causeTimeout is a timer that fails a unit, such as the read header timeout.
 	causeTimeout
 	// causeHandedOver ends a connection whose socket a session it registered took, with no form.
 	causeHandedOver
 	// causeCarrierEnded is the normal end of a carrier, which a byte stream on it reads as a
-	// failure, I3.
+	// failure.
 	causeCarrierEnded
 )
 
@@ -880,7 +880,7 @@ const (
 	datagramFlow
 )
 
-// formOf is the form a layer of a unit of class cl gets when c ends the unit, I2. answered
+// formOf is the form a layer of a unit of class cl gets when c ends the unit. answered
 // reports an answer of the proxy other than the acceptance.
 func formOf(cl class, c cause, answered bool) form {
 	switch {
@@ -900,7 +900,7 @@ func formOf(cl class, c cause, answered bool) form {
 }
 
 // unitEnd is the end of one unit. The first cause wins, as the close error of a quic-go
-// connection does, and the deadline only moves earlier, I4.
+// connection does, and the deadline only moves earlier.
 type unitEnd struct {
 	// done is closed once the closer ended.
 	done     chan struct{}
@@ -925,7 +925,7 @@ func (e *unitEnd) first() cause { return cause(e.cause.Load()) }
 
 func (e *unitEnd) by() time.Time { return time.Unix(0, e.deadline.Load()) }
 
-// sessionCloser ends the legs of a session with the forms c gives, by deadline, I2 and I4.
+// sessionCloser ends the legs of a session with the forms c gives, by deadline.
 type sessionCloser interface {
 	endBy(c cause, deadline time.Time) error
 }

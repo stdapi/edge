@@ -92,11 +92,11 @@ func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 	}
 	// The proxy records a socket it opens before it writes on it, so a request loop is told
 	// apart once the first bytes arrived, and refused with the failed end before they are
-	// parsed, docs/lifecycle.md Refusals.
+	// parsed.
 	first := newPeekConn(conn, nil, 1)
 	if _, err := first.Peek(1); err != nil {
 		if isTimeout(err) {
-			// The read header timeout refuses the negotiation, docs/lifecycle.md Timers.
+			// The read header timeout refuses the negotiation.
 			lingerRefused(conn, socks5.WriteMethod(conn, socks5.MethodNoAcceptable))
 		}
 		return err
@@ -121,9 +121,9 @@ func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	if p.srv.closing.Load() {
-		// A request read after the start of a drain opens no session, and one read during a
-		// cut gets the failed end.
-		if p.srv.cutting() {
+		// A request read after the start of a graceful shutdown opens no session, and one read during a
+		// close gets the failed end.
+		if p.srv.closeStarted() {
 			abort(conn)
 		} else {
 			refuseSOCKS5(conn, socks5.GeneralFailure, bound)
@@ -163,7 +163,7 @@ func (p *Proxy) serveSOCKS5(conn net.Conn) error {
 	// The client sends its ClientHello only once it has the reply, so the reply comes before
 	// termination, as the 200 of a CONNECT does.
 	if err := socks5.WriteReply(conn, socks5.Succeeded, bound); err != nil {
-		// The client did not get its acceptance, a failed end of its leg, I1.
+		// The client did not get its acceptance, a failed end of its leg.
 		_ = sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
 		return err
 	}
@@ -251,9 +251,9 @@ func targetFromSOCKS5(addr socks5.Addr) (Target, error) {
 // that declares no destination.
 func (p *Proxy) serveSOCKS5Associate(ctx context.Context, conn net.Conn, from socks5.Addr, identity string) error {
 	bound := socks5Bound(conn.LocalAddr())
-	// A refusal during a cut is the failed end.
+	// A refusal during a close is the failed end.
 	refuse := func() {
-		if p.srv.cutting() {
+		if p.srv.closeStarted() {
 			abort(conn)
 			return
 		}

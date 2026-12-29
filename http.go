@@ -292,7 +292,7 @@ func (c *HTTPCtx) ForwardRequest(r *http.Request) (*http.Response, error) {
 	}
 
 	// The connection of an HTTP/1.1 round trip ends with its failed end unless the response
-	// is read to its end, docs/lifecycle.md I2.
+	// is read to its end.
 	var g *gatedConn
 	var gen uint64
 	switch {
@@ -491,7 +491,7 @@ func (c *routeCtx) takeUpstreamConn() (socket, top net.Conn) {
 	i.top = nil
 	i.topMu.Unlock()
 	if tc, ok := top.(*tls.Conn); ok {
-		// The half-close of the pipe is bounded as any TLS end of the proxy, I4.
+		// The half-close of the pipe is bounded as any TLS end of the proxy.
 		top = &boundedTLSConn{Conn: tc, done: make(chan struct{})}
 	}
 	return g.Conn, top

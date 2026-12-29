@@ -200,12 +200,12 @@ type quicDemux struct {
 	// with the identity that opened it, and one under the zero key anywhere else.
 	intercepts map[interceptKey]*quicIntercept
 	// raw holds the QUIC connections a [QUIC] handler is serving, what a shutdown waits on.
-	// accepted holds every connection taken off a listener until it is done with, what a
-	// cut closes.
+	// accepted holds every connection taken off a listener until it is done with, what the
+	// close of the proxy ends.
 	raw      map[*quic.Conn]struct{}
 	accepted map[*quic.Conn]struct{}
 	// ending lists the datagram flows taken off their client's flow, by eviction or at
-	// udpFlowIdle, until their closer ended, so the drain and the cut find them, I5.
+	// udpFlowIdle, until their closer ended, so the graceful shutdown and the close find them.
 	ending map[*udpFlow]flowKey
 
 	wg sync.WaitGroup
@@ -221,13 +221,13 @@ type quicDemux struct {
 	closeOnce sync.Once
 
 	mu sync.Mutex
-	// draining refuses the connections and the flows that arrive after the start of a drain,
-	// but a flow in a tunnel that arrived before it, and closing, set from the start of the
-	// cut, refuses every placement. Both are written and,
-	// on the paths that publish state, read under mu, so a publication is either refused or
-	// visible to the first snapshot the shutdown or the cut takes.
-	draining atomic.Bool
-	closing  atomic.Bool
+	// shuttingDown refuses the connections and the flows that arrive after the start of a graceful
+	// shutdown, but a flow in a tunnel that arrived before it, and closing, set from the start of
+	// the close, refuses every placement. Both are written and, on the paths that publish state,
+	// read under mu, so a publication is either refused or visible to the first snapshot the
+	// shutdown or the close takes.
+	shuttingDown atomic.Bool
+	closing      atomic.Bool
 
 	socketResetKey quic.StatelessResetKey
 
@@ -635,8 +635,8 @@ func (c *quicConnCloser) endBy(cs cause, deadline time.Time) error {
 			stop = t.refused
 		}
 		// Session.Close of the connection waits for its handshake, on its flow, so the end of
-		// its tunnel finds the connection and ends it first, I3. Neither the cut nor the end of
-		// its tunnel waits, which keeps the deadline for the normal end of the tunnel, I2.
+		// its tunnel finds the connection and ends it first. Neither the close nor the end of
+		// its tunnel waits, which keeps the deadline for the normal end of the tunnel.
 		c.d.mu.Unlock()
 		waitHandshake(qc, deadline, stop)
 		c.d.mu.Lock()
@@ -691,12 +691,12 @@ func (c *udpFlowCloser) endBy(cs cause, deadline time.Time) error {
 	return nil
 }
 
-// handling reports whether a handler of the flow runs, which the cut waits for as for the
+// handling reports whether a handler of the flow runs, which the close waits for as for the
 // handler of any other unit.
 func (c *udpFlowCloser) handling() bool { return c.u.handling.Load() > 0 }
 
 // appendSessions adds the sessions of what this demux serves to own, and those of the units in a
-// tunnel to inner, which the cut leaves to the closer of the tunnel, or to their own closer for
+// tunnel to inner, which the close leaves to the closer of the tunnel, or to their own closer for
 // a flow already ending.
 func (d *quicDemux) appendSessions(own, inner []*Session) ([]*Session, []*Session) {
 	d.mu.Lock()
@@ -812,20 +812,20 @@ func (d *quicDemux) startTermination() error {
 		IdleTimeout:    d.p.cfg.server.idleTimeout,
 		Logger:         d.p.cfg.logger,
 		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
-			ctx = d.p.srv.cutChild(ctx)
+			ctx = d.p.srv.requestContext(ctx)
 			carrier, _ := c.Context().Value(quicCarrierKey{}).(*quicCarrier)
 			if carrier == nil || carrier.sess == nil {
 				return ctx
 			}
-			// The requests of the connection end with its session, I1, and with the connection.
+			// The requests of the connection end with its session, and with the connection.
 			ctx, cancel := context.WithCancel(ctx)
 			carrier.sess.armRequests(cancel, ctx)
 			d.p.srv.endIdleH3(ctx, c, carrier.sess)
 			return context.WithValue(ctx, sessionKey{}, carrier.sess)
 		},
 	}
-	if d.draining.Load() {
-		// Brought up for a connection that arrived before the drain, it drains at once.
+	if d.shuttingDown.Load() {
+		// Brought up for a connection that arrived before the graceful shutdown, it shuts down at once.
 		go func(h3 *http3.Server) { _ = h3.Shutdown(context.Background()) }(d.h3)
 	}
 	d.resetSecret = resetSecret
@@ -835,13 +835,13 @@ func (d *quicDemux) startTermination() error {
 	return nil
 }
 
-// lateH3 is a server of its own for a connection terminated after the start of the drain, which
-// the drained server refuses.
+// lateH3 is a server of its own for a connection terminated after the start of the graceful
+// shutdown, which the shared server refuses.
 func (d *quicDemux) lateH3() *http3.Server { return newLateH3(d.h3) }
 
 // interceptForLocked returns the stack terminating the connections of client to origin,
-// created on first use. Creation shares the closing critical section with the cut, so no stack
-// appears once the cut began, and the caller closes any evicted stack once off the lock.
+// created on first use. Creation shares the closing critical section with the close, so no stack
+// appears once the close began, and the caller closes any evicted stack once off the lock.
 func (d *quicDemux) interceptForLocked(client net.Addr, origin netip.AddrPort) (*quicIntercept, *quicIntercept, error) {
 	key := interceptKey{}
 	if ta, ok := client.(*tunnelAddr); ok {
@@ -924,7 +924,7 @@ func (d *quicDemux) interceptForLocked(client net.Addr, origin netip.AddrPort) (
 		}
 		return nil
 	}
-	// Taken early, so Session.Close and a cut reach a connection still in its handshake.
+	// Taken early, so Session.Close and a close reach a connection still in its handshake.
 	ln, err := transport.ListenEarly(d.quicTLSConfig(), cfg)
 	if err != nil {
 		dpc.Close()
@@ -969,7 +969,7 @@ func (d *quicDemux) acceptLoop(it *quicIntercept) {
 		if err != nil {
 			return
 		}
-		// Recorded on this goroutine, so a cut reaches the connection before anything else
+		// Recorded on this goroutine, so a close reaches the connection before anything else
 		// has run for it.
 		d.mu.Lock()
 		closing := d.closing.Load()
@@ -981,7 +981,7 @@ func (d *quicDemux) acceptLoop(it *quicIntercept) {
 			_ = closeNoError(qc)
 			continue
 		}
-		// Off the WaitGroup, a handler that ignores its cut would otherwise keep the socket.
+		// Off the WaitGroup, a handler that ignores its context would otherwise keep the socket.
 		go d.serveQUICConn(qc)
 	}
 }
@@ -1002,13 +1002,13 @@ func (d *quicDemux) serveQUICConn(qc *quic.Conn) {
 		return
 	}
 	if d.closing.Load() {
-		// The handshake ended after the cut started.
+		// The handshake ended after the close started.
 		_ = closeNoError(qc)
 		return
 	}
 	if cl, ok := sess.closer.(*quicConnCloser); ok && cl.ran.Load() {
 		// The closer ran during the handshake, waits for it and ends the connection with the
-		// form of its cause, I1.
+		// form of its cause.
 		return
 	}
 	state := qc.ConnectionState().TLS
@@ -1017,12 +1017,12 @@ func (d *quicDemux) serveQUICConn(qc *quic.Conn) {
 	if sess.kind == KindHTTP {
 		sess.setProtocol(HTTP3)
 		srv := d.h3
-		if d.draining.Load() {
+		if d.shuttingDown.Load() {
 			srv = d.lateH3()
 		}
 		err := srv.ServeQUICConn(qc)
 		if errors.Is(err, http.ErrServerClosed) && qc.Context().Err() == nil && srv == d.h3 && !d.closing.Load() {
-			// The drain shut the server down between the check and the serve.
+			// The graceful shutdown shut the server down between the check and the serve.
 			err = d.lateH3().ServeQUICConn(qc)
 		}
 		// Refused or failed before it was established, the connection is still open.
@@ -1055,7 +1055,7 @@ func (d *quicDemux) serveRawQUIC(qc *quic.Conn, sess *Session) {
 		// The closer ended it, and a connection with no closer ends here.
 		_ = closeNoError(qc)
 	}()
-	// A refusal is a normal cause, which ends the connection through its closer, I1.
+	// A refusal is a normal cause, which ends the connection through its closer.
 	refuse := func() { _ = sess.endBy(causeRefused, time.Now().Add(alertWriteTimeout)) }
 
 	e, params := d.p.admitWith(sess.target, KindQUIC)
@@ -1095,7 +1095,7 @@ func (d *quicDemux) serveRawQUIC(qc *quic.Conn, sess *Session) {
 		}
 	}
 
-	// The cut waits for the handler as for the handler of any other session.
+	// The close waits for the handler as for the handler of any other session.
 	d.p.srv.startServing(sess)
 	err := runKindHandler(d.p, sess, func() error { return handler(c) })
 	cs := causeReturned
@@ -1104,7 +1104,7 @@ func (d *quicDemux) serveRawQUIC(qc *quic.Conn, sess *Session) {
 			slog.String("target", sess.target.String()), slog.String("error", err.Error()))
 		cs = causeHandlerErr
 	}
-	// The closer runs once the stream relays the handler started ended, I1, unless another
+	// The closer runs once the stream relays the handler started ended, unless another
 	// cause ends the session first.
 	for c.streams.Load() > 0 && sess.end.first() == causeNone {
 		time.Sleep(5 * time.Millisecond)
@@ -1375,7 +1375,7 @@ func (d *quicDemux) dispatchLong(addr net.Addr, from flowKey, datagram []byte, o
 			return
 		}
 		if d.closing.Load() {
-			// The cut refuses a new connection as the drain does, docs/lifecycle.md Refusals.
+			// The close refuses a new connection as the graceful shutdown does.
 			d.mu.Unlock()
 			d.refuseStateless(addr, from, version, dcid, scid, "the proxy is closing")
 			return
@@ -1385,12 +1385,12 @@ func (d *quicDemux) dispatchLong(addr net.Addr, from flowKey, datagram []byte, o
 			conn.version = version
 			conn.scidLen = uint8(copy(conn.scid[:], scid)) //nolint:gosec // dispatchLong refuses an ID past 20 bytes
 		}
-		draining := d.draining.Load()
+		shuttingDown := d.shuttingDown.Load()
 		d.mu.Unlock()
 		switch {
-		case conn != nil && draining:
-			// The first Initial of the connection arrived after the start of the drain.
-			d.refuseConn(from, conn, quic.ConnectionRefused, "the proxy is draining")
+		case conn != nil && shuttingDown:
+			// The first Initial of the connection arrived after the start of the graceful shutdown.
+			d.refuseConn(from, conn, quic.ConnectionRefused, "the proxy is shutting down")
 		case conn != nil:
 			d.sniff(from, conn, datagram, owned)
 		}
@@ -1609,7 +1609,7 @@ func (d *quicDemux) dispatchDatagram(client net.Addr, from flowKey, datagram []b
 		return true
 	}
 	if from.tunnel != nil && from.tunnel.refusing.Load() {
-		// A tunnel that began its end opens no flow, I3.
+		// A tunnel that began its end opens no flow.
 		return true
 	}
 	if flow == nil && d.ownSource(from) {
@@ -1769,11 +1769,12 @@ func (d *quicDemux) fillSession(sess *Session, client net.Addr) {
 
 // publishUDPLocked places a datagram flow in its client's flow, and returns the flow it took off
 // to make room, the least recently used, for the caller to end off the lock. It refuses every
-// flow once the cut started, and during a drain a flow in no tunnel, under the lock the drain
-// and the cut take, so the flow is either refused or in the snapshot they take.
+// flow once the close started, and during a graceful shutdown a flow in no tunnel, under the lock
+// the graceful shutdown and the close take, so the flow is either refused or in the snapshot they
+// take.
 func (d *quicDemux) publishUDPLocked(from flowKey, client net.Addr, u *udpFlow) (*udpFlow, bool) {
-	// A tunnel that arrived before the drain serves its new flows during it.
-	if d.closing.Load() || (d.draining.Load() && from.tunnel == nil) || d.udps >= maxUDPFlows {
+	// A tunnel that arrived before the graceful shutdown serves its new flows during it.
+	if d.closing.Load() || (d.shuttingDown.Load() && from.tunnel == nil) || d.udps >= maxUDPFlows {
 		return nil, false
 	}
 	flow := d.flowLocked(from, client, time.Now())
@@ -1803,7 +1804,7 @@ func (d *quicDemux) publishUDPLocked(from flowKey, client net.Addr, u *udpFlow) 
 	}
 	flow.udp[u.id] = u
 	d.udps++
-	// Off the WaitGroup, a handler that ignores its cut would otherwise keep the socket.
+	// Off the WaitGroup, a handler that ignores its context would otherwise keep the socket.
 	go d.runOutbound(from, u)
 	return victim, true
 }
@@ -1826,7 +1827,7 @@ func (d *quicDemux) runOutbound(from flowKey, u *udpFlow) {
 	d.mu.Lock()
 	if u.closed.Load() {
 		d.mu.Unlock()
-		// A leg a dial opens after the closer ran gets its failed end, I1.
+		// A leg a dial opens after the closer ran gets its failed end.
 		abort(upstream)
 		return
 	}
@@ -1861,7 +1862,7 @@ func (d *quicDemux) serveDatagram(u *udpFlow, payload []byte, inbound bool) {
 // serveDatagramOn routes one datagram of the flow through c, the context of the direction and
 // the origin it arrived on.
 func (d *quicDemux) serveDatagramOn(u *udpFlow, c *DatagramCtx, payload []byte) {
-	// Counted before the check, so a cut that finds the flow closed waits for this handler.
+	// Counted before the check, so a close that finds the flow closed waits for this handler.
 	u.handling.Add(1)
 	defer u.handling.Add(-1)
 	if u.closed.Load() {
@@ -1962,7 +1963,7 @@ func (d *quicDemux) alternate(u *udpFlow, addr string) (*udpAlt, error) {
 	}
 	d.mu.Unlock()
 	if err != nil {
-		// The closer of the flow ran during the dial, I1.
+		// The closer of the flow ran during the dial.
 		abort(conn)
 		return nil, err
 	}
@@ -2032,7 +2033,7 @@ func (d *quicDemux) runUDPFlow(from flowKey, u *udpFlow) {
 				continue
 			}
 			// udpFlowIdle and the failed read of the origin socket end the flow through its
-			// closer, I1.
+			// closer.
 			c := causePeerFailed
 			if isTimeout(err) {
 				c = causeIdle
@@ -2267,7 +2268,7 @@ func (d *quicDemux) sniff(from flowKey, conn *quicConn, datagram []byte, owned b
 		return // still arriving
 	}
 	// Spawned under the lock close sets closing under, so this Add cannot race the Wait in
-	// close. A connection that arrived before a drain is placed during it.
+	// close. A connection that arrived before a graceful shutdown is placed during it.
 	if d.closing.Load() {
 		d.mu.Unlock()
 		d.refuseConn(from, conn, quic.ConnectionRefused, "the proxy is shutting down")
@@ -2442,7 +2443,7 @@ func (d *quicDemux) beginTermination(from flowKey, client net.Addr, conn *quicCo
 		cancel()
 		return
 	}
-	// Inside the publish critical section, so a cut either refuses this connection or finds it
+	// Inside the publish critical section, so a close either refuses this connection or finds it
 	// in the snapshot it takes under the same lock. startTermination alone cannot guarantee
 	// that once the server is already up. A tunnel that began its end refuses it too.
 	if d.closing.Load() || from.tunnel != nil && from.tunnel.refusing.Load() {
@@ -2631,7 +2632,7 @@ func (d *quicDemux) sweepIdle() {
 	}
 	var ending sync.WaitGroup
 	for _, s := range stale {
-		// udpFlowIdle ends the flow through its closer, I1.
+		// udpFlowIdle ends the flow through its closer.
 		ending.Go(func() { d.endUDPFlow(s.from, s.u, causeIdle) })
 	}
 	defer ending.Wait()
@@ -2639,8 +2640,8 @@ func (d *quicDemux) sweepIdle() {
 		d.closeIntercept(it)
 	}
 	for _, t := range tunnels {
-		// udpFlowIdle is a timer, which ends the tunnel through its closer, I1. The closers run
-		// together, so the sweep waits T at most.
+		// udpFlowIdle is a timer, which ends the tunnel through its closer. The closers run
+		// together, so the sweep waits alertWriteTimeout at most.
 		ending.Go(func() { _ = t.sess.endBy(causeIdle, time.Now().Add(alertWriteTimeout)) })
 	}
 }
@@ -2685,19 +2686,19 @@ func (d *quicDemux) sweepRepliesLocked() {
 	}
 }
 
-// shutdown drains the demux. Nothing new is placed, the HTTP/3 server tells its clients with a
-// GOAWAY and waits for their connections to end, and the connections a handler owns are waited on until
-// ctx is done. The read loop keeps running through all of it, because what is being drained
-// only finishes if its datagrams still arrive.
+// shutdown is the graceful shutdown of the demux. Nothing new is placed, the HTTP/3 server tells
+// its clients with a GOAWAY and waits for their connections to end, and the connections a handler
+// owns are waited on until ctx is done. The read loop keeps running through all of it, because
+// what is being waited on only finishes if its datagrams still arrive.
 func (d *quicDemux) shutdown(ctx context.Context) error {
 	d.mu.Lock()
-	d.draining.Store(true)
+	d.shuttingDown.Store(true)
 	h3 := d.h3
 	d.mu.Unlock()
 
 	var err error
 	if h3 != nil {
-		// quic-go closes every connection once the context of its Shutdown ends, before the cut
+		// quic-go closes every connection once the context of its Shutdown ends, before the close
 		// has ended their requests.
 		err = h3.Shutdown(context.WithoutCancel(ctx))
 	}
@@ -2719,13 +2720,13 @@ poll:
 	return err
 }
 
-// refuseNew is the start of the cut: the demultiplexer admits no new connection or flow, and its
+// refuseNew is the start of the close: the demultiplexer admits no new connection or flow, and its
 // terminating stacks close their listeners, refusing a connection in its handshake that quic-go
 // has not handed over. The unit stage ends what it already serves, and its socket waits for the
 // front stage.
 func (d *quicDemux) refuseNew() {
 	d.mu.Lock()
-	d.draining.Store(true)
+	d.shuttingDown.Store(true)
 	d.closing.Store(true)
 	listeners := make([]*quic.EarlyListener, 0, len(d.intercepts))
 	for _, it := range d.intercepts {
@@ -2790,7 +2791,7 @@ func (d *quicDemux) close() {
 		d.mu.Lock()
 		// The read loop publishes with no lock held across its dials, so close must refuse a
 		// late publication the way a shutdown does.
-		d.draining.Store(true)
+		d.shuttingDown.Store(true)
 		d.closing.Store(true)
 		var sockets []net.Conn
 		var tunnels []*connectUDPTunnel
@@ -2827,7 +2828,7 @@ func (d *quicDemux) close() {
 		d.mu.Unlock()
 
 		// The connections end first, the CONNECTION_CLOSE of those inside a tunnel queued before
-		// the tunnel ends, I3. Then the tunnels, then the stacks and the sockets that carry
+		// the tunnel ends. Then the tunnels, then the stacks and the sockets that carry
 		// them. http3.Server.Close would wait for every handler, so every accepted connection is
 		// closed here.
 		var wg sync.WaitGroup

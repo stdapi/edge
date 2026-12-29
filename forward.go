@@ -49,7 +49,7 @@ type forwarder struct {
 	shared struct{ http, https *upstreamPool }
 	pools  *simplelru.LRU[poolKey, *upstreamPool]
 	// retired keeps the last pools the LRU evicted, to which their connections in flight
-	// return, so the pool stage of the cut ends those as idle connections. Guarded by mu.
+	// return, so the pool stage of the close ends those as idle connections. Guarded by mu.
 	retired     [maxPools]*upstreamPool
 	retiredNext int
 	mu          sync.Mutex
@@ -125,8 +125,8 @@ type gatedConn struct {
 	inflight atomic.Value
 	waiter   atomic.Pointer[chan struct{}]
 	// exchange is the generation of that request, shifted by exBits, and its state. A close
-	// while it failed resets the connection, docs/lifecycle.md End forms, Upstream request.
-	// The generation keeps a late hook or body of an earlier request off the next one.
+	// while it failed resets the connection. The generation keeps a late hook or body of an earlier
+	// request off the next one.
 	exchange atomic.Uint64
 	// alpn is the protocol a connection over TLS negotiated, alpnH1 or alpnH2, once a request
 	// reused it.
@@ -404,7 +404,7 @@ func newForwarder(p *Proxy) (*forwarder, error) {
 func (f *forwarder) close() { f.closed.Do(f.closeOnce) }
 
 func (f *forwarder) closeOnce() {
-	// The pools and the chained connections under them share one T, I4.
+	// The pools and the chained connections under them share one alertWriteTimeout.
 	deadline := time.Now().Add(alertWriteTimeout)
 	f.mu.Lock()
 	pools := f.pools.Values()

@@ -205,8 +205,7 @@ func (c *socks5UDPConn) Close() error {
 	return nil
 }
 
-// closeBy ends the association by deadline, its control connection with the normal end of TCP,
-// docs/lifecycle.md End forms, Datagram flow.
+// closeBy ends the association by deadline, its control connection with the normal end of TCP.
 func (c *socks5UDPConn) closeBy(deadline time.Time) error {
 	c.closeOnce.Do(func() {
 		_ = c.sock.Close()

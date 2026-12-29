@@ -4211,7 +4211,7 @@ func TestConnectUDP_CloseEndsATunnelBehindAClientThatStoppedAcknowledging(t *tes
 		}
 	}
 	require.NotNil(t, tunnel)
-	// A carrier hands its tunnel what is left of its own deadline, I4.
+	// A carrier hands its tunnel what is left of its own deadline.
 	start := time.Now()
 	require.NoError(t, tunnel.endBy(causeClosed, start.Add(alertWriteTimeout/4)))
 	assert.Less(t, time.Since(start), alertWriteTimeout/2)
@@ -4427,7 +4427,7 @@ func TestConnectUDP_TunnelCloseEndsTheLegsOfItsInnerConnections(t *testing.T) {
 	}
 }
 
-func TestConnectUDP_DrainKeepsATunnelThatArrivedBefore(t *testing.T) {
+func TestConnectUDP_GracefulShutdownKeepsATunnelThatArrivedBefore(t *testing.T) {
 	fx := newUDPFixture(t)
 	origin := newUDPOrigin(t, "127.0.0.1:0", echoReply)
 	tun := fx.mustOpen(t, viaH3, udpReq{target: origin.addr.String()})
@@ -4440,7 +4440,7 @@ func TestConnectUDP_DrainKeepsATunnelThatArrivedBefore(t *testing.T) {
 	go func() { _ = fx.p.Shutdown(ctx) }()
 	// Past the idle end of an HTTP/3 connection with no request in flight.
 	time.Sleep(2*alertWriteTimeout + 500*time.Millisecond)
-	tun.send(t, 0, []byte("during the drain"))
+	tun.send(t, 0, []byte("during the graceful shutdown"))
 	origin.next(t)
 	tun.recv(t)
 }
@@ -4461,7 +4461,7 @@ func (g *nameGate) LookupNetIP(ctx context.Context, network, host string) ([]net
 	return g.inner.LookupNetIP(ctx, network, host)
 }
 
-func TestConnectUDP_DrainServesATunnelReadBeforeIt(t *testing.T) {
+func TestConnectUDP_GracefulShutdownServesATunnelReadBeforeIt(t *testing.T) {
 	for _, front := range []string{viaH3, viaH2, viaH1} {
 		t.Run(front, func(t *testing.T) {
 			if front == viaH2 && !extendedConnectEnabled() {
@@ -4488,12 +4488,12 @@ func TestConnectUDP_DrainServesATunnelReadBeforeIt(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 			close(gate.release)
 			tun := <-opened
-			assert.NotEqual(t, http.StatusServiceUnavailable, tun.status, "a CONNECT-UDP read before the drain is refused as one that arrived after it")
+			assert.NotEqual(t, http.StatusServiceUnavailable, tun.status, "a CONNECT-UDP read before the graceful shutdown is refused as one that arrived after it")
 		})
 	}
 }
 
-func TestConnectUDP_DemuxBroughtUpDuringTheDrainDrains(t *testing.T) {
+func TestConnectUDP_DemuxBroughtUpDuringTheGracefulShutdownShutsDown(t *testing.T) {
 	for _, front := range []string{viaH3, viaH1} {
 		t.Run(front, func(t *testing.T) {
 			fx := newUDPFixture(t)
@@ -4516,7 +4516,7 @@ func TestConnectUDP_DemuxBroughtUpDuringTheDrainDrains(t *testing.T) {
 			d := fx.p.srv.tunnels
 			fx.p.srv.mu.Unlock()
 			require.NotNil(t, d)
-			require.True(t, d.draining.Load(), "the demultiplexer of the tunnels refuses the QUIC connections that arrive after the start of the drain")
+			require.True(t, d.shuttingDown.Load(), "the demultiplexer of the tunnels refuses the QUIC connections that arrive after the start of the graceful shutdown")
 		})
 	}
 }
@@ -4865,7 +4865,7 @@ func TestConnectUDP_SessionCloseOfAnH1TunnelClosesItsSocketAfterItsFIN(t *testin
 		return tunnel != nil
 	}, 3*time.Second, 5*time.Millisecond)
 	ct := tunnel.closer.(*connectUDPTunnel)
-	// A carrier hands its tunnel what is left of its own deadline, I4.
+	// A carrier hands its tunnel what is left of its own deadline.
 	start := time.Now()
 	require.NoError(t, tunnel.endBy(causeClosed, start.Add(alertWriteTimeout/4)))
 	assert.Less(t, time.Since(start), alertWriteTimeout/2)
@@ -4882,7 +4882,7 @@ func TestConnectUDP_SessionCloseOfAnH1TunnelClosesItsSocketAfterItsFIN(t *testin
 }
 
 func TestConnectUDP_TunnelCloseGivesItsInnerConnectionsTheirNormalEnd(t *testing.T) {
-	for _, mode := range []string{"tunnel", "inner", "cut"} {
+	for _, mode := range []string{"tunnel", "inner", "Close"} {
 		closeInner := mode == "inner"
 		for _, stream := range []bool{false, true} {
 			name := mode
@@ -4930,7 +4930,7 @@ func TestConnectUDP_TunnelCloseGivesItsInnerConnectionsTheirNormalEnd(t *testing
 					}
 				}
 				require.NotNil(t, target)
-				if mode == "cut" {
+				if mode == "Close" {
 					require.NoError(t, p.Close())
 				} else {
 					require.NoError(t, target.Close())
@@ -4950,10 +4950,10 @@ func TestConnectUDP_TunnelCloseGivesItsInnerConnectionsTheirNormalEnd(t *testing
 				cErr, _ := errors.AsType[*quic.ApplicationError](context.Cause(qc.Context()))
 				assert.Equal(t, quic.ApplicationErrorCode(0), appErr.ErrorCode, "Session.Close gives the layers under the messages their normal end")
 				if cErr != nil {
-					// At a cut, the front stage may close the front before the client read the close of
+					// At a close, the front stage may close the front before the client read the close of
 					// the inner connection queued ahead of it.
 					want := []quic.ApplicationErrorCode{0}
-					if mode == "cut" {
+					if mode == "Close" {
 						want = append(want, h3NoError)
 					}
 					assert.Contains(t, want, cErr.ErrorCode, "client leg code")
@@ -5481,8 +5481,8 @@ func (c *countedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func TestConnectUDP_ClientResetOfAnHTTP3TunnelBeforeItsConnectionEndsFailsItsInnerConnections(t *testing.T) {
-	// quic-go drops a RESET_STREAM still queued at CONNECTION_CLOSE, docs/lifecycle.md Limits,
-	// so the client sends its reset before the close.
+	// quic-go drops a RESET_STREAM still queued at CONNECTION_CLOSE, so the client sends its reset
+	// before the close.
 	for _, gap := range []time.Duration{200 * time.Microsecond, time.Millisecond} {
 		t.Run(gap.String(), func(t *testing.T) {
 			originCA, err := GenerateCA()
@@ -5542,7 +5542,7 @@ func TestConnectUDP_ClientResetOfAnHTTP3TunnelBeforeItsConnectionEndsFailsItsInn
 	}
 }
 
-func TestConnectUDP_CutWaitsForADatagramHandlerInATunnel(t *testing.T) {
+func TestConnectUDP_CloseWaitsForADatagramHandlerInATunnel(t *testing.T) {
 	echo := udpEcho(t)
 	ca, err := GenerateCA()
 	require.NoError(t, err)
@@ -5574,10 +5574,10 @@ func TestConnectUDP_CutWaitsForADatagramHandlerInATunnel(t *testing.T) {
 		t.Fatal("the handler did not run")
 	}
 	require.NoError(t, p.Close())
-	require.True(t, returned.Load(), "the cut returned before the datagram handler of a flow in a tunnel")
+	require.True(t, returned.Load(), "the close returned before the datagram handler of a flow in a tunnel")
 }
 
-func TestConnectUDP_CutGivesTheInnerConnectionOfATunnelItsClose(t *testing.T) {
+func TestConnectUDP_CloseGivesTheInnerConnectionOfATunnelItsClose(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	resolver := &fakeResolver{addrs: map[string][]netip.Addr{h3Authority: {netip.MustParseAddr("127.0.0.1")}}}
@@ -5609,7 +5609,7 @@ func TestConnectUDP_CutGivesTheInnerConnectionOfATunnelItsClose(t *testing.T) {
 	select {
 	case <-qc.Context().Done():
 	case <-time.After(3 * time.Second):
-		t.Fatal("the cut left the inner connection of the tunnel with no CONNECTION_CLOSE")
+		t.Fatal("the close left the inner connection of the tunnel with no CONNECTION_CLOSE")
 	}
 	appErr, ok := errors.AsType[*quic.ApplicationError](context.Cause(qc.Context()))
 	require.True(t, ok, "the inner connection ended with %v", context.Cause(qc.Context()))

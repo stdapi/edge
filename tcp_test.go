@@ -999,12 +999,12 @@ func TestTCP_DialAfterSessionCloseFails(t *testing.T) {
 	}
 }
 
-func TestTCP_DialAfterTheCutFails(t *testing.T) {
+func TestTCP_DialAfterTheCloseFails(t *testing.T) {
 	origin, upstream := oneConnOrigin(t)
-	cut, dialed := make(chan struct{}), make(chan error, 1)
+	closed, dialed := make(chan struct{}), make(chan error, 1)
 	p := testProxy(t)
 	p.MustAdd[TCP](origin, func(c *TCPCtx) error {
-		<-cut
+		<-closed
 		_, err := c.DialTo(context.Background(), origin)
 		dialed <- err
 		return err
@@ -1012,11 +1012,11 @@ func TestTCP_DialAfterTheCutFails(t *testing.T) {
 	connectStream(t, startProxy(t, p), origin)
 	waitForSessions(t, p, 1)
 	require.NoError(t, p.Close())
-	close(cut)
+	close(closed)
 	assert.ErrorIs(t, <-dialed, net.ErrClosed)
 	select {
 	case <-upstream:
-		t.Error("a dial after the cut reached the origin")
+		t.Error("a dial after the close reached the origin")
 	case <-time.After(200 * time.Millisecond):
 	}
 }
@@ -1130,7 +1130,7 @@ func TestTCP_StartTLSTerminatesAClientHelloAfterTheSniffTimeout(t *testing.T) {
 }
 
 func TestTCP_CloseCancelsADialToInProgressWhateverItsContext(t *testing.T) {
-	for _, by := range []string{"Session.Close", "cut"} {
+	for _, by := range []string{"Session.Close", "Close"} {
 		t.Run(by, func(t *testing.T) {
 			canceled := make(chan bool, 1)
 			tr := DefaultTransport()
@@ -1163,7 +1163,7 @@ func TestTCP_CloseCancelsADialToInProgressWhateverItsContext(t *testing.T) {
 			require.NoError(t, err)
 			sess := <-running
 			time.Sleep(200 * time.Millisecond)
-			if by == "cut" {
+			if by == "Close" {
 				require.NoError(t, p.Close())
 			} else {
 				require.NoError(t, sess.Close())

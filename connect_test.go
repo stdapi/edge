@@ -265,7 +265,7 @@ func openH2ConnectTo(t *testing.T, origin net.Listener, h TCP) (*Proxy, *Session
 	return p, waitForSessions(t, p, 1)[0], resp
 }
 
-// assertStreamReset checks that the client sees its CONNECT stream reset, how a cut reaches
+// assertStreamReset checks that the client sees its CONNECT stream reset, how a close reaches
 // it over HTTP/2, and returns the error of its read.
 func assertStreamReset(t *testing.T, resp *http.Response) error {
 	t.Helper()
@@ -305,7 +305,7 @@ func TestConnect_CloseOnAStalledH2StreamReturns(t *testing.T) {
 	assertStreamReset(t, resp)
 }
 
-func TestConnect_ShutdownDeadlineCutsAStalledH2Stream(t *testing.T) {
+func TestConnect_ShutdownDeadlineClosesAStalledH2Stream(t *testing.T) {
 	p, _, resp := stalledH2Connect(t)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
@@ -321,7 +321,7 @@ func TestConnect_CloseOnAnIdleH2StreamResets(t *testing.T) {
 	assertStreamReset(t, resp)
 }
 
-func TestConnect_ShutdownDeadlineCutsAnIdleH2Stream(t *testing.T) {
+func TestConnect_ShutdownDeadlineClosesAnIdleH2Stream(t *testing.T) {
 	p, _, resp := openH2Connect(t, sinkOrigin(t))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
@@ -357,14 +357,14 @@ func TestConnect_CloseResetsAnH2StreamOutsideItsHandlerIO(t *testing.T) {
 	}
 }
 
-func TestConnect_ShutdownDeadlineCutsAnH2StreamOutsideItsHandlerIO(t *testing.T) {
+func TestConnect_ShutdownDeadlineClosesAnH2StreamOutsideItsHandlerIO(t *testing.T) {
 	p, _, resp, ended := idleH2Connect(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 	err := p.Shutdown(ctx)
 	assert.True(t, errors.Is(err, context.DeadlineExceeded), "%v", err)
-	// The client reads the reset or the end of the connection, see the limits in
-	// docs/lifecycle.md.
+	// The client reads the reset or the end of the connection: net/http writes RST_STREAM
+	// from its own goroutine, so the connection may end before it.
 	assertStreamReset(t, resp)
 	select {
 	case <-ended:
@@ -398,7 +398,7 @@ func TestConnect_CloseWaitsForTheRequestsInFlightBeforeItReturns(t *testing.T) {
 	}()
 	assertStreamReset(t, resp)
 	<-closed
-	assert.True(t, returned.Load(), "the cut returned before the handler of a request in flight")
+	assert.True(t, returned.Load(), "the close returned before the handler of a request in flight")
 }
 
 func TestConnect_CloseEndsTheContextOfAnH2StreamNotYetAdmitted(t *testing.T) {
@@ -1332,14 +1332,14 @@ func TestConnect_H2ClientResetReachesTheHandlerAsARead(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the handler did not read the reset")
 	}
-	require.False(t, s.ctxDone, "the session ended on a peer end while its handler ran, I1")
-	require.NoError(t, s.writeErr, "the closer ran on a peer end while the handler ran, I1")
+	require.False(t, s.ctxDone, "the session ended on a peer end while its handler ran")
+	require.NoError(t, s.writeErr, "the closer ran on a peer end while the handler ran")
 	require.NoError(t, up.SetReadDeadline(time.Now().Add(2*time.Second)))
 	b, _ := io.ReadAll(up)
 	require.Equal(t, "bye", string(b))
 }
 
-func TestConnect_CutEndsAnH2StreamPlacedAsHTTPBeforeItsConnection(t *testing.T) {
+func TestConnect_CloseEndsAnH2StreamPlacedAsHTTPBeforeItsConnection(t *testing.T) {
 	for i := range 5 {
 		p := testProxy(t)
 		p.MustAdd("origin.test/", okHandler)
@@ -1368,6 +1368,6 @@ func TestConnect_CutEndsAnH2StreamPlacedAsHTTPBeforeItsConnection(t *testing.T) 
 				ended = true
 			}
 		}
-		require.True(t, ended, "run %d: the cut ended the connection before the stream on it", i)
+		require.True(t, ended, "run %d: the close ended the connection before the stream on it", i)
 	}
 }

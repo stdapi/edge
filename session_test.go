@@ -908,7 +908,7 @@ func TestSession_AdmissionRefusedOnceEnded(t *testing.T) {
 	}
 }
 
-func TestSession_EndsAtTheCutWithoutWaitingForItsHandler(t *testing.T) {
+func TestSession_EndsAtTheCloseWithoutWaitingForItsHandler(t *testing.T) {
 	fronts := []struct {
 		name string
 		open func(t *testing.T, h TCP) *Proxy
@@ -956,16 +956,16 @@ func TestSession_EndsAtTheCutWithoutWaitingForItsHandler(t *testing.T) {
 			return p
 		}},
 	}
-	cuts := []struct {
+	closes := []struct {
 		name string
-		cut  func(p *Proxy, sess *Session) error
+		end  func(p *Proxy, sess *Session) error
 	}{
 		{"SessionClose", func(_ *Proxy, sess *Session) error { return sess.Close() }},
 		{"ProxyClose", func(p *Proxy, _ *Session) error { return p.Close() }},
 	}
 	for _, front := range fronts {
-		for _, cut := range cuts {
-			t.Run(front.name+"/"+cut.name, func(t *testing.T) {
+		for _, by := range closes {
+			t.Run(front.name+"/"+by.name, func(t *testing.T) {
 				started, release := make(chan struct{}), make(chan struct{})
 				p := front.open(t, parkedStream(started, release))
 				t.Cleanup(func() { close(release) })
@@ -973,12 +973,12 @@ func TestSession_EndsAtTheCutWithoutWaitingForItsHandler(t *testing.T) {
 				sess := waitForSessions(t, p, 1)[0]
 
 				done := make(chan error, 1)
-				go func() { done <- cut.cut(p, sess) }()
+				go func() { done <- by.end(p, sess) }()
 				select {
 				case err := <-done:
 					require.NoError(t, err)
 				case <-time.After(3 * time.Second):
-					t.Fatal("the cut waited for the handler")
+					t.Fatal("the close waited for the handler")
 				}
 				assertSessionEnded(t, p, sess)
 			})

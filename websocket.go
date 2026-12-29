@@ -529,7 +529,7 @@ func (h *wsHop) end(goingAway bool, deadline time.Time) {
 		h.awaitEnd(ended, how, deadline)
 		return
 	}
-	// The first cause decides the forms, I1, so a hop a reader ended once the closer began still
+	// The first cause decides the forms, so a hop a reader ended once the closer began still
 	// gets its Close.
 	send := !h.sentClose
 	code := h.closeCodeLocked(goingAway)
@@ -597,7 +597,7 @@ func (h *wsHop) failBy(ended chan struct{}, how hopEnd, deadline time.Time) {
 }
 
 // awaitEnd waits until deadline for the end how of the transport of h that a reader began, which
-// ended closes, then closes the connection, or resets it when that end is a reset, I4.
+// ended closes, then closes the connection, or resets it when that end is a reset.
 func (h *wsHop) awaitEnd(ended chan struct{}, how hopEnd, deadline time.Time) {
 	if !waitUntil(ended, deadline) && how == hopAbort {
 		abort(h.conn)

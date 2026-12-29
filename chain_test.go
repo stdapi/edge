@@ -2771,7 +2771,7 @@ func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T)
 }
 
 func TestChain_PooledH3ConnectionEndedByItsPoolGivesItsExitTheNormalEnd(t *testing.T) {
-	for _, how := range []string{"pool", "cut"} {
+	for _, how := range []string{"pool", "Close"} {
 		t.Run(how, func(t *testing.T) {
 			originCA, err := GenerateCA(WithCASubject("edge h3 origin CA"))
 			require.NoError(t, err)

@@ -82,12 +82,12 @@ type schemeConn struct {
 	// once it is read. asked is the read deadline last asked for, applied once the bound goes.
 	headerBy atomic.Int64
 	asked    atomic.Int64
-	// dmu guards reached, set once the connection reached its server, inDrain, once it reached it
-	// after the start of the drain, h2, once it reached it over TLS as HTTP/2, and begun, once the
-	// first byte of a request arrived. The drain bounds the connection between reached and begun
-	// alone.
+	// dmu guards reached, set once the connection reached its server, inShutdown, once it reached it
+	// after the start of the graceful shutdown, h2, once it reached it over TLS as HTTP/2, and
+	// begun, once the first byte of a request arrived. The graceful shutdown bounds the connection
+	// between reached and begun alone.
 	dmu sync.Mutex
-	// wmu orders the wake of the front stage of the cut against the deadlines set meanwhile.
+	// wmu orders the wake of the front stage of the close against the deadlines set meanwhile.
 	wmu    sync.Mutex
 	outPos int
 	maxStr int
@@ -103,18 +103,18 @@ type schemeConn struct {
 	stage atomic.Uint32
 
 	// The header block being read.
-	stream  uint32
-	last    uint32
-	state   uint8
-	end     bool
-	inBlock bool
-	request bool
-	skip    bool
-	desync  bool
-	reached bool
-	inDrain bool
-	h2      bool
-	begun   bool
+	stream     uint32
+	last       uint32
+	state      uint8
+	end        bool
+	inBlock    bool
+	request    bool
+	skip       bool
+	desync     bool
+	reached    bool
+	inShutdown bool
+	h2         bool
+	begun      bool
 	// held marks the frame ending a request block, kept in out until it is read in full since
 	// the field is added only to a block that decodes.
 	held bool
@@ -184,11 +184,11 @@ func (c *schemeConn) markBegun(toHeader bool) {
 	}
 }
 
-// markReached records that the connection reached its server, after the start of the drain when
-// inDrain is set, and over TLS as HTTP/2 when h2 is.
-func (c *schemeConn) markReached(inDrain, h2 bool) {
+// markReached records that the connection reached its server, after the start of the graceful
+// shutdown when inShutdown is set, and over TLS as HTTP/2 when h2 is.
+func (c *schemeConn) markReached(inShutdown, h2 bool) {
 	c.dmu.Lock()
-	c.reached, c.inDrain, c.h2 = true, inDrain, h2
+	c.reached, c.inShutdown, c.h2 = true, inShutdown, h2
 	c.dmu.Unlock()
 }
 
@@ -209,8 +209,8 @@ func (c *schemeConn) beginEnd() {
 	c.wmu.Unlock()
 }
 
-// expire gives the connection its failed end at the deadline of the front stage of the cut unless
-// its end began, which bounds itself, I4.
+// expire gives the connection its failed end at the deadline of the front stage of the close unless
+// its end began, which bounds itself.
 func (c *schemeConn) expire() {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -231,19 +231,19 @@ func (c *schemeConn) keepWoken() {
 	c.wmu.Unlock()
 }
 
-// drainBy sets the deadline of the drain on conn, the front connection over this one, until the
-// first byte of a request arrived, docs/lifecycle.md The drain. A TLS handshake still in progress
-// is bounded by the read header timeout, T then counting from its end, and by the deadline of the
-// drain when there is none.
-func (c *schemeConn) drainBy(conn net.Conn, deadline time.Time) {
+// shutdownBy sets the deadline of the graceful shutdown on conn, the front connection over this
+// one, until the first byte of a request arrived. A TLS handshake still in progress is bounded by
+// the read header timeout, alertWriteTimeout then counting from its end, and by the deadline of
+// the graceful shutdown when there is none.
+func (c *schemeConn) shutdownBy(conn net.Conn, deadline time.Time) {
 	c.dmu.Lock()
 	defer c.dmu.Unlock()
-	if c.inDrain || (!c.reached && c.headerBy.Load() != 0) || c.begun {
-		// One that reached its server after the start has its T from then already.
+	if c.inShutdown || (!c.reached && c.headerBy.Load() != 0) || c.begun {
+		// One that reached its server after the start has its deadline from then already.
 		return
 	}
 	if c.reached && c.h2 {
-		// An HTTP/2 connection gets its GOAWAY at the start, endDrained, which the read that
+		// An HTTP/2 connection gets its GOAWAY at the start, endWithoutRequest, which the read that
 		// ends now hands it to.
 		deadline = time.Now()
 	}

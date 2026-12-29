@@ -54,7 +54,7 @@ const (
 )
 
 // refuseHello refuses the session of conn with alert, a cause of the session that its closer
-// ends, I1, the alert and the read after it written once the cause is stored.
+// ends, the alert and the read after it written once the cause is stored.
 func refuseHello(sess *Session, conn net.Conn, alert byte, err error) error {
 	answer := func() {
 		if writeAlert(conn, alert) == nil {
@@ -100,7 +100,7 @@ func (p *Proxy) terminate(ctx context.Context, conn *peekConn, sess *Session) er
 		return p.serveSilent(ctx, conn, sess)
 	}
 	if err != nil {
-		// A peer end before the first byte, a session that runs no handler, I1.
+		// A peer end before the first byte, a session that runs no handler.
 		if errors.Is(err, io.EOF) {
 			_ = sess.endBy(causePeer, time.Now().Add(alertWriteTimeout))
 			return nil
@@ -166,7 +166,7 @@ func (p *Proxy) terminate(ctx context.Context, conn *peekConn, sess *Session) er
 }
 
 // sniffFailed gives sess its failed end when the peer failed its leg during the sniff of conn, a
-// session that runs no handler, I1, and returns the error of that failure.
+// session that runs no handler, and returns the error of that failure.
 func sniffFailed(sess *Session, conn *peekConn) error {
 	err := conn.peerFailure()
 	if err != nil {
@@ -175,9 +175,9 @@ func sniffFailed(sess *Session, conn *peekConn) error {
 	return err
 }
 
-// closeRefused ends a session refused after its handshake: the failed end when the cut or its
+// closeRefused ends a session refused after its handshake: the failed end when the close or its
 // carrier ended it, and otherwise close_notify then the normal end of TCP within
-// alertDrainTimeout, RFC 8446 section 6.1, docs/lifecycle.md Refusals.
+// alertDrainTimeout, RFC 8446 section 6.1.
 func closeRefused(sess *Session, tc *tlsConn, err error) {
 	switch {
 	case errors.Is(err, errSessionEnded):
@@ -199,7 +199,7 @@ func (p *Proxy) placeTLS(ctx context.Context, conn *peekConn, sess *Session) err
 	case alert != 0:
 		return refuseHello(sess, conn, alert, err)
 	case isTimeout(err):
-		// The read header timeout is a failed cause, I2.
+		// The read header timeout is a failed cause.
 		_ = sess.endBy(causeTimeout, time.Now().Add(alertWriteTimeout))
 		return err
 	default:
@@ -340,7 +340,7 @@ func (p *Proxy) servePlain(ctx context.Context, conn *peekConn, sess *Session) e
 		return err
 	}
 	if placed == plainTimedOut {
-		// An answer, so the connection gets its normal end, docs/lifecycle.md Refusals.
+		// An answer, so the connection gets its normal end.
 		_ = sess.endAfter(causeRefused, time.Now().Add(alertWriteTimeout), func() {
 			err = writeRawStatus(conn, http.StatusRequestTimeout)
 		})
@@ -350,7 +350,7 @@ func (p *Proxy) servePlain(ctx context.Context, conn *peekConn, sess *Session) e
 		err := p.serveCandidates(ctx, conn, sess, candidates, nil)
 		if errors.Is(err, ErrConnectionRejected) {
 			// The entries changed while the session was admitted, a refusal of its first
-			// request, docs/lifecycle.md Refusals.
+			// request.
 			_ = sess.endAfter(causeRefused, time.Now().Add(alertWriteTimeout), func() {
 				_ = writeRawStatus(conn, http.StatusForbidden)
 			})
@@ -559,14 +559,14 @@ func (p *Proxy) serveTerminatedHTTP(conn net.Conn, sess *Session, state *tls.Con
 	}
 	err := srv.Serve(ln)
 	if srv == p.srv.term2 && errors.Is(err, http.ErrServerClosed) && !ln.isTaken() {
-		// The drain shut its server down before the connection reached it.
+		// The graceful shutdown shut its server down before the connection reached it.
 		late := p.srv.newTerm(p.srv.term2.Protocols)
 		shutdownOnceServing(late)
 		err = late.Serve(ln)
 	}
 	ln.wait()
 	if sess.end.first() == causeNone {
-		// The session ends with its connection, which gives it its cause, I1.
+		// The session ends with its connection, which gives it its cause.
 		_ = sess.endBy(served.causeOfEnd(), time.Now().Add(alertWriteTimeout))
 	}
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {

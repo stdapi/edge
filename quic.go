@@ -123,10 +123,10 @@ func (c *QUICCtx) Dial() (*quic.Conn, error) {
 // opens a new connection, closed when the handler returns.
 func (c *QUICCtx) DialTo(ctx context.Context, addr string) (*quic.Conn, error) {
 	if c.ctx.Err() != nil {
-		// A dial after the end of the session opens nothing, I1.
+		// A dial after the end of the session opens nothing.
 		return nil, net.ErrClosed
 	}
-	// The closer of the session cancels a dial in progress, whatever ctx, I1.
+	// The closer of the session cancels a dial in progress, whatever ctx.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -430,7 +430,7 @@ func (s *QUICStream) Relay() error {
 	}
 	dstW, dstR, err := s.Open()
 	if err != nil {
-		// The stream is a message in flight, which gets its failed end, I2.
+		// The stream is a message in flight, which gets its failed end.
 		if w, ok := s.srcW.(interface{ CancelWrite(quic.StreamErrorCode) }); ok {
 			w.CancelWrite(s.fail)
 		}
@@ -493,8 +493,8 @@ func endStreamCopy(src io.Reader, dst io.WriteCloser, err error, fail quic.Strea
 
 // closePeer closes to with the application error that ended the peer connection, and with its
 // failed end after a transport error, or after an idle timeout with a stream in flight. It
-// closes once the relays of streams ended, within T, the bytes they already read written to
-// to first, I2. A normal end of to, a connection the proxy accepted, waits for its peer as
+// closes once the relays of streams ended, within alertWriteTimeout, the bytes they already read
+// written to to first. A normal end of to, a connection the proxy accepted, waits for its peer as
 // closeAcceptedBy does.
 func closePeer(to *quic.Conn, err error, streams *atomic.Int64, accepted bool) {
 	deadline := time.Now().Add(alertWriteTimeout)

@@ -309,7 +309,7 @@ func rejectRequest(w http.ResponseWriter, r *http.Request) {
 // abortWith gives the response to r its failed end: a reset stream, or the failed end of its
 // connection for a response delimited by the close. On HTTP/3 the reset has code until a body
 // byte went through w, and H3_INTERNAL_ERROR after, since quic-go hands over no stream past
-// that byte, docs/lifecycle.md Limits.
+// that byte.
 func abortWith(w http.ResponseWriter, r *http.Request, code http3.ErrCode) {
 	if !r.ProtoAtLeast(1, 1) {
 		if sess := sessionFromRequest(r); sess != nil && sess.httpConn != nil {

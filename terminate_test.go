@@ -2570,7 +2570,7 @@ func TestTerminate_RefusalAfterTheHandshakeReadsUntilTheClientEnds(t *testing.T)
 	require.Equal(t, "FIN", peerEnd(raw, 2*time.Second), "the refusal closed the socket before the client ended")
 }
 
-func TestTerminate_DrainEndOfAFreshConnectionResetsNothing(t *testing.T) {
+func TestTerminate_GracefulShutdownEndOfAFreshConnectionResetsNothing(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p := testProxyWithCA(t, ca)

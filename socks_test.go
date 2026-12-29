@@ -1947,7 +1947,7 @@ func TestSOCKS5_EveryRefusalIsReadBeforeTheEnd(t *testing.T) {
 	}
 }
 
-func TestSOCKS5_RequestReadDuringTheDrainIsRefused(t *testing.T) {
+func TestSOCKS5_RequestReadDuringTheGracefulShutdownIsRefused(t *testing.T) {
 	p := testProxy(t)
 	var ran atomic.Bool
 	p.MustAdd[TCP]("[127.0.0.0/8]", func(*TCPCtx) error {
@@ -1976,7 +1976,7 @@ func TestSOCKS5_RequestReadDuringTheDrainIsRefused(t *testing.T) {
 	assert.False(t, ran.Load())
 }
 
-func TestSOCKS5_DrainKeepsAnAssociationAndItsNewFlows(t *testing.T) {
+func TestSOCKS5_GracefulShutdownKeepsAnAssociationAndItsNewFlows(t *testing.T) {
 	first, second := udpEcho(t), udpEcho(t)
 	ca, err := GenerateCA()
 	require.NoError(t, err)
@@ -1992,7 +1992,7 @@ func TestSOCKS5_DrainKeepsAnAssociationAndItsNewFlows(t *testing.T) {
 	go func() { _ = p.Shutdown(ctx) }()
 	time.Sleep(200 * time.Millisecond)
 	body, _ = echoThroughSOCKS(t, client, net.UDPAddrFromAddrPort(second), "during")
-	assert.Equal(t, "during", body, "a new flow of an association admitted before the drain")
+	assert.Equal(t, "during", body, "a new flow of an association admitted before the graceful shutdown")
 }
 
 func TestSOCKS5_SilentClientIsRefusedAtTheReadHeaderTimeout(t *testing.T) {

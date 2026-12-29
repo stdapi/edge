@@ -202,7 +202,7 @@ func TestUpgrade_TransparentPlaintextPipeIsListedAndClosed(t *testing.T) {
 	require.NoError(t, pipe.Close())
 	_, _ = raw.Write([]byte("ping\n"))
 	_, err = br.ReadString('\n')
-	assert.Error(t, err, "the pipe is cut, nothing echoes back")
+	assert.Error(t, err, "the pipe is closed, nothing echoes back")
 	waitForSessions(t, p, 0)
 }
 
@@ -2334,15 +2334,15 @@ func stalledTLSWebSocketOrigin(t *testing.T, maxVersion uint16) *httptest.Server
 
 func TestUpgrade_WebSocketEndWithAStalledTLSOriginIsBounded(t *testing.T) {
 	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
-		for _, by := range []string{"Session.Close", "cut"} {
+		for _, by := range []string{"Session.Close", "Close"} {
 			t.Run(tls.VersionName(version)+"/"+by, func(t *testing.T) {
-				stalledTLSWebSocketEnd(t, version, by == "cut")
+				stalledTLSWebSocketEnd(t, version, by == "Close")
 			})
 		}
 	}
 }
 
-func stalledTLSWebSocketEnd(t *testing.T, version uint16, cut bool) {
+func stalledTLSWebSocketEnd(t *testing.T, version uint16, closeProxy bool) {
 	origin := stalledTLSWebSocketOrigin(t, version)
 	u, err := url.Parse(origin.URL)
 	require.NoError(t, err)
@@ -2385,7 +2385,7 @@ func stalledTLSWebSocketEnd(t *testing.T, version uint16, cut bool) {
 	done := make(chan time.Duration, 1)
 	start := time.Now()
 	go func() {
-		if cut {
+		if closeProxy {
 			_ = p.Close()
 		} else {
 			_ = sess.Close()
@@ -2393,7 +2393,7 @@ func stalledTLSWebSocketEnd(t *testing.T, version uint16, cut bool) {
 		done <- time.Since(start)
 	}()
 	bound := 2 * alertWriteTimeout
-	if cut {
+	if closeProxy {
 		bound = 7 * alertWriteTimeout
 	}
 	select {
@@ -2710,7 +2710,7 @@ func TestUpgrade_PipeOnAnH2ConnectEndsWithItsCarrier(t *testing.T) {
 	select {
 	case <-returned:
 	case <-time.After(3 * time.Second):
-		t.Fatal("the pipe on a stream outlived the peer reset of its carrier, I3")
+		t.Fatal("the pipe on a stream outlived the peer reset of its carrier")
 	}
 }
 
@@ -2917,7 +2917,7 @@ func TestUpgrade_WebSocketEndKeepsTheDeadlineOfItsCloser(t *testing.T) {
 	}()
 	start := time.Now()
 	c.toClient.end(true, start.Add(alertWriteTimeout))
-	require.LessOrEqual(t, time.Since(start), alertWriteTimeout+100*time.Millisecond, "the end ran past the deadline of its closer, I4")
+	require.LessOrEqual(t, time.Since(start), alertWriteTimeout+100*time.Millisecond, "the end ran past the deadline of its closer")
 }
 
 func TestUpgrade_WebSocketCloseOfTheClientGetsTheFINOfTheProxyAtOnce(t *testing.T) {

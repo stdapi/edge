@@ -155,10 +155,10 @@ func (c *TCPCtx) serverName() string {
 // returns.
 func (c *TCPCtx) DialTo(ctx context.Context, addr string) (net.Conn, error) {
 	if c.ctx.Err() != nil {
-		// A dial after the end of the session opens nothing, I1.
+		// A dial after the end of the session opens nothing.
 		return nil, net.ErrClosed
 	}
-	// The closer of the session cancels a dial in progress, whatever ctx, I1.
+	// The closer of the session cancels a dial in progress, whatever ctx.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -212,7 +212,7 @@ func (c *TCPCtx) upgradeTLS(ctx context.Context, conn net.Conn, addr, serverName
 	}
 	tc := tlsClient(conn, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
-		// A failed TLS layer gives what is under it its failed end, I2.
+		// A failed TLS layer gives what is under it its failed end.
 		abort(conn)
 		return nil, fmt.Errorf("tls handshake with %s: %w", addr, err)
 	}
@@ -371,8 +371,8 @@ func (c *TCPCtx) legs(normal bool) ([]net.Conn, bool) {
 	return append(legs, c.extra...), ending
 }
 
-// end runs the closer of the session once the handler returned err, I1. A client leg that got
-// a TLS alert ends first with the normal end of TCP, the alert being an answer, I2.
+// end runs the closer of the session once the handler returned err. A client leg that got
+// a TLS alert ends first with the normal end of TCP, the alert being an answer.
 func (c *TCPCtx) end(err error) {
 	c.lingerAfterAlert()
 	cs := causeReturned
