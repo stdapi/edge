@@ -409,12 +409,14 @@ func TestHTTP_HTTP3TrailerSectionRefusedByQUICGoIsMalformed(t *testing.T) {
 		{name: "name with a space", field: hf("x check", "sum")},
 		{name: "value with a NUL", field: hf("x-check", "s\x00m")},
 		{name: "field not allowed in trailers", field: hf("content-length", "1")},
+		{name: "connection-specific field", field: hf("connection", "close")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newTLSProxyBench(t, always(okReply))
 			got := b.dialH3Front(t).roundTrip(t, h3Request("POST", "origin.test", "/"), h3Data("a"), h3Headers([]hpack.HeaderField{tc.field}))
-			require.NoError(t, got.err)
-			assert.Equal(t, strconv.Itoa(http.StatusBadRequest), got.status())
+			code, ok := h3ErrCode(got.err)
+			require.True(t, ok, "the stream ended with %v, status %q", got.err, got.status())
+			assert.Equal(t, http3.ErrCodeMessageError, code)
 		})
 	}
 }
@@ -2303,14 +2305,17 @@ type h3Conn struct {
 	goaway   chan uint64
 }
 
-func newH3Conn(qc *quic.Conn) (*h3Conn, error) {
+func newH3Conn(qc *quic.Conn) (*h3Conn, error) { return newH3ConnWith(qc, nil) }
+
+// newH3ConnWith is newH3Conn with settings as the payload of its SETTINGS frame.
+func newH3ConnWith(qc *quic.Conn, settings []byte) (*h3Conn, error) {
 	c := &h3Conn{Conn: qc, settings: make(chan map[uint64]uint64, 1), goaway: make(chan uint64, 4)}
 	ctrl, err := qc.OpenUniStream()
 	if err != nil {
 		return nil, err
 	}
 	c.ctrl = ctrl
-	if _, err := ctrl.Write(append([]byte{0x00}, capsuleOf(h3FrameSettings, nil)...)); err != nil {
+	if _, err := ctrl.Write(append([]byte{0x00}, capsuleOf(h3FrameSettings, settings)...)); err != nil {
 		return nil, err
 	}
 	go func() {
@@ -2521,6 +2526,35 @@ func cutResponse(t *testing.T, version string) error {
 	}
 	release()
 	return s.message(true).err
+}
+
+// wantH3Close checks that the peer closes qc with code.
+func wantH3Close(t *testing.T, qc *quic.Conn, code http3.ErrCode) {
+	t.Helper()
+	select {
+	case <-qc.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection stayed open")
+	}
+	ae, ok := errors.AsType[*quic.ApplicationError](context.Cause(qc.Context()))
+	require.True(t, ok, "the connection ended with %v", context.Cause(qc.Context()))
+	assert.True(t, ae.Remote, "this end closed the connection")
+	assert.Equal(t, code, http3.ErrCode(ae.ErrorCode))
+}
+
+// wantH3SettingsClose checks that an HTTP/3 front closes with code a connection whose SETTINGS
+// frame has payload.
+func wantH3SettingsClose(t *testing.T, payload []byte, code http3.ErrCode) {
+	t.Helper()
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	front, _ := startQUICFront(t, testProxy(t), ca)
+	qc := dialQUICFront(t, front, ca)
+	ctrl, err := qc.OpenUniStream()
+	require.NoError(t, err)
+	_, err = ctrl.Write(append([]byte{0x00}, capsuleOf(h3FrameSettings, payload)...))
+	require.NoError(t, err)
+	wantH3Close(t, qc, code)
 }
 
 // wantMalformedRequest checks the answer to a malformed request, a stream error with one of
@@ -3936,14 +3970,14 @@ var proxyConformance = []conformanceCase{
 			}
 			for _, exit := range allExits {
 				t.Run(exit, func(t *testing.T) {
-					if exit == viaH3 {
-						t.Skip("quic-go rejects an invalid or conflicting Content-Length on the 200 answering the CONNECT and ends the tunnel at the Content-Length it accepts, before edge gets the stream.")
-					}
 					for _, tc := range cases {
 						if !slices.Contains(tc.exits, exit) {
 							continue
 						}
 						t.Run(tc.name, func(t *testing.T) {
+							if exit == viaH3 && (tc.name == "an invalid length" || tc.name == "two lengths") {
+								t.Skip("quic-go rejects an invalid or conflicting Content-Length on the 200 answering the CONNECT, before edge gets the stream.")
+							}
 							b := newExitBench(t, exit, nil, tc.answer)
 							w := b.tunnel(t, "origin.test:80", "")
 							b.origin.next(t)
@@ -5560,8 +5594,15 @@ var proxyConformance = []conformanceCase{
 	// RFC 9114, the HTTP/3 front.
 	{
 		id: "rfc9114/4.1/1", name: "a HEADERS frame after the trailer section of a request",
-		req:  "Receipt of an invalid sequence of frames MUST be treated as a connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA frame before any HEADERS frame, or a HEADERS or DATA frame after the trailing HEADERS frame, is considered invalid.",
-		skip: "quic-go fails the request body on a frame after the trailer section and leaves the connection open, and edge answers 400 once the body fails.",
+		req: "Receipt of an invalid sequence of frames MUST be treated as a connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA frame before any HEADERS frame, or a HEADERS or DATA frame after the trailing HEADERS frame, is considered invalid.",
+		run: func(t *testing.T) {
+			b := newTLSProxyBench(t, always(okReply))
+			for _, last := range [][]byte{h3Headers([]hpack.HeaderField{hf("x-more", "1")}), h3Data("b")} {
+				h := b.dialH3Front(t)
+				h.open(t, h3Request("POST", "origin.test", "/"), h3Data("a"), h3Headers([]hpack.HeaderField{hf("x-check", "sum")}), last)
+				wantH3Close(t, h.Conn, http3.ErrCodeFrameUnexpected)
+			}
+		},
 	},
 	{
 		id: "rfc9114/4.1.1/1", name: "an origin failing after part of its response",
@@ -5709,8 +5750,15 @@ var proxyConformance = []conformanceCase{
 	},
 	{
 		id: "rfc9114/4.3.1/3", name: "a request without :scheme",
-		req:  "All HTTP/3 requests MUST include exactly one value for the :method, :scheme, and :path pseudo-header fields, unless the request is a CONNECT request; see Section 4.4.",
-		skip: "quic-go accepts a request without :scheme and exposes none to a handler, so edge has no way to find the request malformed and forwards it.",
+		req: "All HTTP/3 requests MUST include exactly one value for the :method, :scheme, and :path pseudo-header fields, unless the request is a CONNECT request; see Section 4.4.",
+		run: func(t *testing.T) {
+			b := newTLSProxyBench(t, always(okReply))
+			h := b.dialH3Front(t)
+			wantMalformedRequest(t, h.roundTrip(t, h3Headers([]hpack.HeaderField{
+				hf(":method", "GET"), hf(":authority", "origin.test"), hf(":path", "/"),
+			})), http3.ErrCodeMessageError)
+			assert.Equal(t, int32(0), b.origin.accepted.Load(), "the proxy forwarded a malformed request")
+		},
 	},
 	{
 		id: "rfc9114/4.4/1", name: "CONNECT over HTTP/3 to an authority without a port",
@@ -5745,8 +5793,15 @@ var proxyConformance = []conformanceCase{
 	},
 	{
 		id: "rfc9114/4.4/4", name: "HEADERS on a stream tunnel",
-		req:  "Once the CONNECT method has completed, only DATA frames are permitted to be sent on the stream.  Extension frames MAY be used if specifically permitted by the definition of the extension.  Receipt of any other known frame type MUST be treated as a connection error of type H3_FRAME_UNEXPECTED.",
-		skip: "quic-go reads a HEADERS frame on a CONNECT stream as its trailer section and leaves the connection open, before edge gets the frame.",
+		req: "Once the CONNECT method has completed, only DATA frames are permitted to be sent on the stream.  Extension frames MAY be used if specifically permitted by the definition of the extension.  Receipt of any other known frame type MUST be treated as a connection error of type H3_FRAME_UNEXPECTED.",
+		run: func(t *testing.T) {
+			b := newProxyBench(t, drainOrigin("pong"))
+			b.p.MustAdd("origin.test", relayStream)
+			h := b.dialH3Front(t)
+			s := h.connect(t, "origin.test:80")
+			s.send(t, h3Data("\x01ping"), h3Headers([]hpack.HeaderField{hf("x-check", "sum")}))
+			wantH3Close(t, h.Conn, http3.ErrCodeFrameUnexpected)
+		},
 	},
 	{
 		id: "rfc9114/4.4/5", name: "FIN from the client on a stream tunnel",
@@ -5931,13 +5986,23 @@ var proxyConformance = []conformanceCase{
 	},
 	{
 		id: "rfc9114/7.1/1", name: "a SETTINGS frame with a byte past its last setting",
-		req:  "A frame payload that contains additional bytes after the identified fields or a frame payload that terminates before the end of the identified fields MUST be treated as a connection error of type H3_FRAME_ERROR.",
-		skip: "quic-go closes the connection with H3_CLOSED_CRITICAL_STREAM, and edge never reads the control stream.",
+		req: "A frame payload that contains additional bytes after the identified fields or a frame payload that terminates before the end of the identified fields MUST be treated as a connection error of type H3_FRAME_ERROR.",
+		run: func(t *testing.T) {
+			setting := quicvarint.Append(quicvarint.Append(nil, 0x06), 1<<16)
+			wantH3SettingsClose(t, append(setting, 0x33), http3.ErrCodeFrameError)
+		},
 	},
 	{
 		id: "rfc9114/7.1/2", name: "a request stream ending inside a DATA frame",
-		req:  "When a stream terminates cleanly, if the last frame on the stream was truncated, this MUST be treated as a connection error of type H3_FRAME_ERROR.",
-		skip: "quic-go ends the request body cleanly where the stream ends inside a DATA frame and leaves the connection open, so edge forwards the content it received, or answers 400 when that content falls short of its Content-Length.",
+		req: "When a stream terminates cleanly, if the last frame on the stream was truncated, this MUST be treated as a connection error of type H3_FRAME_ERROR.",
+		run: func(t *testing.T) {
+			b := newTLSProxyBench(t, always(okReply))
+			h := b.dialH3Front(t)
+			data := h3Data("abcd")
+			s := h.open(t, h3Request("POST", "origin.test", "/"), data[:len(data)-2])
+			closeRequest(t, s.Stream)
+			wantH3Close(t, h.Conn, http3.ErrCodeFrameError)
+		},
 	},
 	{
 		id: "rfc9114/7.2.3/1", name: "CANCEL_PUSH from the client for a push never promised",
@@ -5946,8 +6011,12 @@ var proxyConformance = []conformanceCase{
 	},
 	{
 		id: "rfc9114/7.2.4.1/1", name: "SETTINGS with a setting HTTP/2 defined",
-		req:  "Setting identifiers that were defined in [HTTP/2] where there is no corresponding HTTP/3 setting have also been reserved (Section 11.2.2).  These reserved settings MUST NOT be sent, and their receipt MUST be treated as a connection error of type H3_SETTINGS_ERROR.",
-		skip: "quic-go ignores the settings 0x00 and 0x02 to 0x05, and edge never reads the control stream.",
+		req: "Setting identifiers that were defined in [HTTP/2] where there is no corresponding HTTP/3 setting have also been reserved (Section 11.2.2).  These reserved settings MUST NOT be sent, and their receipt MUST be treated as a connection error of type H3_SETTINGS_ERROR.",
+		run: func(t *testing.T) {
+			for id := uint64(0x02); id <= 0x05; id++ {
+				wantH3SettingsClose(t, quicvarint.Append(quicvarint.Append(nil, id), 1), http3.ErrCodeSettingsError)
+			}
+		},
 	},
 	{
 		id: "rfc9114/7.2.5/1", name: "PUSH_PROMISE from the client",
@@ -6089,8 +6158,21 @@ var proxyConformance = []conformanceCase{
 	},
 	{
 		id: "rfc9114/4.4/13", name: "HEADERS from the upstream proxy after the 200 answering the CONNECT",
-		req:  "Once the CONNECT method has completed, only DATA frames are permitted to be sent on the stream.  Extension frames MAY be used if specifically permitted by the definition of the extension.  Receipt of any other known frame type MUST be treated as a connection error of type H3_FRAME_UNEXPECTED.",
-		skip: "quic-go reads a HEADERS frame after the response on a request stream as its trailer section and leaves the connection open, before edge gets the frame.",
+		req: "Once the CONNECT method has completed, only DATA frames are permitted to be sent on the stream.  Extension frames MAY be used if specifically permitted by the definition of the extension.  Receipt of any other known frame type MUST be treated as a connection error of type H3_FRAME_UNEXPECTED.",
+		run: func(t *testing.T) {
+			b := newH3UpstreamBench(t, nil, func(o *rawOrigin, c *h3Conn, s *h3Stream) {
+				if !upstreamConnect(o, s) {
+					return
+				}
+				_, _ = s.Write(slices.Concat(h3Headers([]hpack.HeaderField{hf(":status", "200")}), h3Headers([]hpack.HeaderField{hf("x-check", "sum")})))
+				<-c.Context().Done()
+				code, _ := h3ErrCode(context.Cause(c.Context()))
+				o.note(fmt.Sprintf("%#x", uint64(code)))
+			})
+			b.tunnel(t, "origin.test:80", "")
+			b.origin.next(t)
+			assert.Equal(t, fmt.Sprintf("%#x", uint64(http3.ErrCodeFrameUnexpected)), b.origin.nextNote(t))
+		},
 	},
 	{
 		id: "rfc9114/4.4/14", name: "FIN from the client on a tunnel through an upstream proxy",

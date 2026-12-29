@@ -153,15 +153,6 @@ func (p *datagramPipe) run(onEnd func(failed bool)) {
 		// The capsule parser reports an end of the stream inside a capsule as
 		// io.ErrUnexpectedEOF, and one between two capsules as io.EOF.
 		rerr := p.readCapsules()
-		if endedWithConn(rerr) {
-			// quic-go reports the end of the connection to a read ahead of a reset of the
-			// stream that arrived with it, and the next read reports the reset.
-			if _, err := p.str.Read(make([]byte, 1)); err != nil {
-				if se, ok := errors.AsType[*quic.StreamError](err); ok && se.Remote {
-					rerr = err
-				}
-			}
-		}
 		p.readErr = rerr
 		close(p.readDone)
 		var err error
@@ -209,8 +200,8 @@ func cleanEnd(err error) bool {
 }
 
 // quicCleanEnd reports whether err is the normal end of a QUIC connection: an application code
-// of no error, H3_NO_ERROR or the code 0 quic-go closes an idle pooled HTTP/3 connection with,
-// or the idle timeout. Any other code, a transport error and a stateless reset are failures.
+// of no error, H3_NO_ERROR or the code 0 of a protocol other than HTTP/3, or the idle timeout. Any
+// other code, a transport error and a stateless reset are failures.
 func quicCleanEnd(err error) bool {
 	if appErr, ok := errors.AsType[*quic.ApplicationError](err); ok {
 		return appErr.ErrorCode == h3NoError || appErr.ErrorCode == 0

@@ -206,18 +206,17 @@ func (p *Proxy) openTunnel(ctx context.Context, w http.ResponseWriter, r *http.R
 		}
 		// A tunnel closed meanwhile is accepted all the same, and serve ends it with its normal
 		// end.
-		// HTTPStream writes the header, so the pipe exists only once the tunnel is accepted.
+		// The header goes out first, so the pipe exists only once the tunnel is accepted.
 		w.Header().Set(http3.CapsuleProtocolHeader, "?1")
 		w.WriteHeader(http.StatusOK)
-		str, err := streamer.HTTPStream()
-		if err != nil {
+		if err := http.NewResponseController(w).Flush(); err != nil {
 			// The 200 did not go out, a failed end of the client.
 			tun.noSender()
 			_ = tun.sess.endBy(causePeerFailed, time.Now().Add(alertWriteTimeout))
 			abortWith(w, r, http3.ErrCodeRequestCanceled)
 			return nil
 		}
-		pipe := newDatagramPipe(str, capsules)
+		pipe := newDatagramPipe(streamer.HTTPStream(), capsules)
 		tun.accept(pipe)
 		pipe.run(func(failed bool) {
 			if failed {

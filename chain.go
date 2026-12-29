@@ -827,7 +827,7 @@ func readAnswer(br *bufio.Reader) (int, http.Header, error) {
 }
 
 // finalStatus reports whether code ends the answers to a request. A 101 ends them, as in
-// quic-go's client.
+// net/http's client.
 func finalStatus(code int) bool {
 	return code >= 200 || code == http.StatusSwitchingProtocols
 }

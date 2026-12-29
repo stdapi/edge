@@ -696,6 +696,7 @@ var malformedBodyErrors = [...]string{
 	"frame received after trailers",
 	"header field is not lower-case",
 	"invalid header field name",
+	"invalid connection-specific header field",
 	"invalid header field value",
 	"invalid trailer field name",
 }

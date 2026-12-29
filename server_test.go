@@ -1506,10 +1506,14 @@ func TestServe_HTTP2ClientWithoutConnect(t *testing.T) {
 	addr, pool := startProxyTLS(t, p, ca)
 	client := &http.Client{
 		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			Proxy:             http.ProxyURL(&url.URL{Scheme: "https", Host: addr}),
-			TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
-			ForceAttemptHTTP2: true,
+		// net/http does not negotiate HTTP/2 with a proxy since Go 1.27.5, go.dev/issue/83349, so
+		// the connection to the proxy is dialed here while the request names the origin.
+		Transport: &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+				d := tls.Dialer{Config: &tls.Config{RootCAs: pool, NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12}}
+				return d.DialContext(ctx, "tcp", addr)
+			},
 		},
 	}
 
@@ -1685,9 +1689,14 @@ func TestServe_SessionTLSOnATLSFrontListener(t *testing.T) {
 	addr, pool := startProxyTLS(t, p, ca)
 	client := &http.Client{
 		Timeout: 10 * time.Second,
+		// net/http sends no ALPN to an https proxy since Go 1.27.5, so the dial does the TLS and
+		// the proxy is given as http, which sends the same absolute-form request over it.
 		Transport: &http.Transport{
-			Proxy:           http.ProxyURL(&url.URL{Scheme: "https", Host: addr}),
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
+			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				d := tls.Dialer{Config: &tls.Config{RootCAs: pool, NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12}}
+				return d.DialContext(ctx, network, addr)
+			},
 		},
 	}
 

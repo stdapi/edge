@@ -796,6 +796,7 @@ type h2Stream struct {
 	closed   atomic.Bool
 	aborted  atomic.Bool
 	expired  atomic.Bool
+	answered bool // guarded by wmu
 	sent     bool // guarded by wmu
 	finished bool // guarded by cmu
 }
@@ -850,6 +851,7 @@ func (s *h2Stream) writeHeader(code int) {
 		return
 	}
 	s.w.WriteHeader(code)
+	s.answered = true
 	if s.h3 != nil {
 		// A header that failed to go out is retried by the next write.
 		_, _ = s.takeLocked()
@@ -921,11 +923,13 @@ func (s *h2Stream) endReads() error {
 // written and with none otherwise. The caller holds wmu.
 func (s *h2Stream) takeLocked() (*http3.Stream, error) {
 	if s.str == nil {
-		str, err := s.h3.HTTPStream()
-		if err != nil {
-			return nil, err
+		// quic-go sends the header on a flush alone, which would answer 200 with none written.
+		if s.answered {
+			if err := s.flush(); err != nil {
+				return nil, err
+			}
 		}
-		s.str = str
+		s.str = s.h3.HTTPStream()
 	}
 	return s.str, nil
 }
@@ -1001,18 +1005,13 @@ func (s *h2Stream) reset(code http3.ErrCode) {
 		return
 	}
 	// The take waits for the write lock, so stop first ends any write in flight.
-	open := s.stop(false)
+	s.stop(false)
 	s.wmu.Lock()
-	str, err := s.takeLocked()
-	s.wmu.Unlock()
-	if err != nil {
-		// The header failed to go out, and the handler resets the stream as it returns.
-		s.aborted.Store(true)
-		if open {
-			_ = s.endReads()
-		}
-		return
+	if s.str == nil {
+		s.str = s.h3.HTTPStream()
 	}
+	str := s.str
+	s.wmu.Unlock()
 	str.CancelWrite(quic.StreamErrorCode(code))
 	str.CancelRead(quic.StreamErrorCode(code))
 }

@@ -65,7 +65,7 @@ func TestH2Stream_CloseWriteOnHTTP3KeepsReceiving(t *testing.T) {
 	up := startH3Upstream(t, ca, nil, false, func(w http.ResponseWriter, r *http.Request) {
 		s := newH2Stream(w, r, nil, nil)
 		defer func() { _ = s.Close() }()
-		w.WriteHeader(http.StatusOK)
+		s.writeHeader(http.StatusOK)
 		var res result
 		if _, err := s.Write([]byte("pong")); err == nil {
 			_ = s.CloseWrite()

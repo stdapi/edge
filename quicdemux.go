@@ -207,7 +207,6 @@ type quicDemux struct {
 	// ending lists the datagram flows taken off their client's flow, by eviction or at
 	// udpFlowIdle, until their closer ended, so the drain and the cut find them, I5.
 	ending map[*udpFlow]flowKey
-	h3Gate h3Gate
 
 	wg sync.WaitGroup
 
@@ -813,7 +812,6 @@ func (d *quicDemux) startTermination() error {
 		IdleTimeout:    d.p.cfg.server.idleTimeout,
 		Logger:         d.p.cfg.logger,
 		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
-			d.h3Gate.counted(c)
 			ctx = d.p.srv.cutChild(ctx)
 			carrier, _ := c.Context().Value(quicCarrierKey{}).(*quicCarrier)
 			if carrier == nil || carrier.sess == nil {
@@ -828,7 +826,7 @@ func (d *quicDemux) startTermination() error {
 	}
 	if d.draining.Load() {
 		// Brought up for a connection that arrived before the drain, it drains at once.
-		go func(h3 *http3.Server) { _ = d.h3Gate.shutdown(context.Background(), h3) }(d.h3)
+		go func(h3 *http3.Server) { _ = h3.Shutdown(context.Background()) }(d.h3)
 	}
 	d.resetSecret = resetSecret
 	d.socketResetKey = socketResetKey
@@ -1022,12 +1020,7 @@ func (d *quicDemux) serveQUICConn(qc *quic.Conn) {
 		if d.draining.Load() {
 			srv = d.lateH3()
 		}
-		var err error
-		if srv == d.h3 {
-			err = d.h3Gate.serve(srv, qc)
-		} else {
-			err = srv.ServeQUICConn(qc)
-		}
+		err := srv.ServeQUICConn(qc)
 		if errors.Is(err, http.ErrServerClosed) && qc.Context().Err() == nil && srv == d.h3 && !d.closing.Load() {
 			// The drain shut the server down between the check and the serve.
 			err = d.lateH3().ServeQUICConn(qc)
@@ -1330,7 +1323,7 @@ func (d *quicDemux) dispatchLong(addr net.Addr, from flowKey, datagram []byte, o
 	}
 	initial := quicsniff.IsInitial(datagram[0], version)
 	if initial && len(datagram) < quicsniff.MinClientInitialDatagram {
-		// RFC 9000 section 14.1 applies to every Initial, and quic-go only checks the first.
+		// RFC 9000 section 14.1, which a connection still being placed has no quic-go to apply.
 		return
 	}
 
@@ -2706,7 +2699,7 @@ func (d *quicDemux) shutdown(ctx context.Context) error {
 	if h3 != nil {
 		// quic-go closes every connection once the context of its Shutdown ends, before the cut
 		// has ended their requests.
-		err = d.h3Gate.shutdown(context.WithoutCancel(ctx), h3)
+		err = h3.Shutdown(context.WithoutCancel(ctx))
 	}
 
 	// A handler serving a raw QUIC connection or a datagram flow ends when its peers do.
@@ -2763,7 +2756,7 @@ func (d *quicDemux) refuseNew() {
 	}
 	if h3 != nil {
 		// The GOAWAY of every HTTP/3 connection, which the front stage then closes.
-		go func() { _ = d.h3Gate.shutdown(context.Background(), h3) }()
+		go func() { _ = h3.Shutdown(context.Background()) }()
 	}
 }
 

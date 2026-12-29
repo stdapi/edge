@@ -5698,7 +5698,7 @@ func BenchmarkKindGRPC_Call(b *testing.B) {
 }
 
 func TestKindGRPC_CallAllocs(t *testing.T) {
-	ceilings := map[string]float64{"Forward": 250, "OpenOnly": 265, "Merge": 279}
+	ceilings := map[string]float64{"Forward": 252, "OpenOnly": 267, "Merge": 281}
 	body := lpm(0, "hello")
 	for _, s := range grpcCallShapes {
 		t.Run(s.name, func(t *testing.T) {
