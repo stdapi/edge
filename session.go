@@ -519,7 +519,7 @@ func (s *Session) carrierEnd() (cause, bool) {
 }
 
 func (s *Session) inFlight(closer sessionCloser, carried int) bool {
-	if s.kind == KindHTTP && s.handlers.moreThan(carried) {
+	if s.requested.Load() && s.handlers.moreThan(carried) {
 		return true
 	}
 	f, ok := closer.(interface{ inFlight() bool })
