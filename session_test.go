@@ -30,6 +30,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -1166,9 +1167,9 @@ func TestSession_CloseSharesItsDeadlineWithWhatItCarries(t *testing.T) {
 	inner.carrier = front
 	require.True(t, p.srv.registerSession(inner, got))
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, front.Close())
-	assert.Less(t, time.Since(start), flushTimeout*3/2, "the carrier's own legs got a deadline of their own")
+	assert.Less(t, time.Since(start), flushTimeout*3/2+pausetest.Since(start), "the carrier's own legs got a deadline of their own")
 	assert.Equal(t, <-got, <-got)
 }
 
@@ -1420,9 +1421,9 @@ func TestSession_CloseResetsAnHTTP3FrontRequest(t *testing.T) {
 		rt <- err
 	}()
 	sess := <-got
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, sess.Close())
-	assert.Less(t, time.Since(start), flushTimeout, "Session.Close waited past its deadline")
+	assert.Less(t, time.Since(start), flushTimeout+pausetest.Since(start), "Session.Close waited past its deadline")
 	var connErr error
 	select {
 	case <-conn.Context().Done():
@@ -1478,9 +1479,9 @@ func TestSession_CloseResetsATerminatedHTTP3Request(t *testing.T) {
 		rt <- err
 	}()
 	sess := <-got
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, sess.Close())
-	assert.Less(t, time.Since(start), flushTimeout, "Session.Close waited past its deadline")
+	assert.Less(t, time.Since(start), flushTimeout+pausetest.Since(start), "Session.Close waited past its deadline")
 	assert.Error(t, <-returned, "the handler's request context outlived Session.Close")
 	assertH3RequestReset(t, <-rt)
 }

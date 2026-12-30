@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -1258,14 +1259,14 @@ func TestTransparent_PlaintextAuthorityPeekIsBounded(t *testing.T) {
 	t.Run("a client that stalls in its headers", func(t *testing.T) {
 		const timeout = 500 * time.Millisecond
 		conn, br, _ := setup(t, WithReadHeaderTimeout(timeout))
-		start := time.Now()
+		start := pausetest.Now(t)
 		_, err := fmt.Fprint(conn, "GET /probe HTTP/1.1\r\nX-A: a\r\n")
 		require.NoError(t, err)
 		resp, err := http.ReadResponse(br, nil)
 		require.NoError(t, err)
 		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
-		assert.Less(t, time.Since(start), 2*timeout-100*time.Millisecond, "one header timeout in all")
+		assert.Less(t, time.Since(start), 2*timeout-100*time.Millisecond+pausetest.Since(start), "one header timeout in all")
 	})
 }
 

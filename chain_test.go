@@ -30,6 +30,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stdapi/edge/internal/h2tunnel"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -310,11 +311,11 @@ func TestChain_RefusedCONNECTReportsTheStatus(t *testing.T) {
 	tr.Proxy = fixedProxy("http://" + proxy)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	_, err := newUpstreamDialer(tr).dial(ctx, "tcp", "example.test:443", "https")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "407")
-	assert.Less(t, time.Since(start), time.Second)
+	assert.Less(t, time.Since(start), time.Second+pausetest.Since(start))
 }
 
 func TestChain_CONNECTResponseIsBounded(t *testing.T) {
@@ -2127,11 +2128,11 @@ func TestChain_RefusedSOCKS5CONNECTReportsTheReply(t *testing.T) {
 	tr.Proxy = fixedProxy("socks5://" + proxy)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	_, err := newUpstreamDialer(tr).dial(ctx, "tcp", "example.test:443", "https")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not allowed by ruleset")
-	assert.Less(t, time.Since(start), time.Second)
+	assert.Less(t, time.Since(start), time.Second+pausetest.Since(start))
 }
 
 func TestChain_DatagramFlowThroughSOCKS5(t *testing.T) {
@@ -2604,9 +2605,9 @@ func BenchmarkOwnSockets(b *testing.B) {
 func TestChain_CapsuleExitCloseReturnsAtOnce(t *testing.T) {
 	_, client := tlsPipe(t)
 	c := &connectUDPConn{pipe: newCapsulePipe(client, bufio.NewReader(client))}
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, c.Close())
-	assert.Less(t, time.Since(start), flushTimeout/2, "Close blocked on a proxy that stopped reading")
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "Close blocked on a proxy that stopped reading")
 }
 
 func TestChain_ExitUnderAQUICLegGetsTheFormOfItsEnd(t *testing.T) {
@@ -2742,7 +2743,8 @@ func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T)
 
 	sock.stall.Store(true)
 	q := &QUICCtx{dialed: conn}
-	deadline := time.Now().Add(300 * time.Millisecond)
+	start := pausetest.Now(t)
+	deadline := start.Add(300 * time.Millisecond)
 	done := make(chan struct{})
 	go func() {
 		q.endLegs(causeReturned, deadline)
@@ -2750,7 +2752,7 @@ func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T)
 	}()
 	select {
 	case <-done:
-		require.WithinDuration(t, deadline, time.Now(), 200*time.Millisecond)
+		require.WithinDuration(t, deadline, time.Now(), 200*time.Millisecond+pausetest.Since(start))
 	case <-time.After(3 * flushTimeout):
 		t.Fatal("the end of a QUIC leg over a stalled exit ran past the deadline of its closer")
 	}
@@ -2881,13 +2883,13 @@ func TestChain_EarlierDeadlineOfASecondCloserBoundsTheLeg(t *testing.T) {
 	sock.stall.Store(true)
 	v, _ := quicLegs.Load(conn)
 	leg := v.(*quicLeg)
-	start := time.Now()
+	start := pausetest.Now(t)
 	go func() { _ = closeQUIC(conn, 0, causeReturned, start.Add(2*time.Second)) }()
 	time.Sleep(20 * time.Millisecond)
 	_ = closeQUIC(conn, 0, causeReturned, start.Add(300*time.Millisecond))
 	select {
 	case <-leg.done:
-		require.WithinDuration(t, start.Add(300*time.Millisecond), time.Now(), 300*time.Millisecond)
+		require.WithinDuration(t, start.Add(300*time.Millisecond), time.Now(), 300*time.Millisecond+pausetest.Since(start))
 	case <-time.After(3 * time.Second):
 		t.Fatal("leg never ended")
 	}

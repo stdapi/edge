@@ -38,6 +38,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http/httpguts"
@@ -6651,10 +6652,10 @@ func TestHTTP_SessionCloseCancelsTheUpstreamRequestOfAnHTTP11Request(t *testing.
 	require.NoError(t, err)
 	sess := <-sessc
 	<-arrived
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, sess.Close())
 	// The upstream request ends with the request closer, before the normal end of the connection.
-	assert.Less(t, (<-ended).Sub(start), flushTimeout/2)
+	assert.Less(t, (<-ended).Sub(start), flushTimeout/2+pausetest.Since(start))
 }
 
 func TestHTTP_UpgradeFieldOnHTTP10After1xx(t *testing.T) {

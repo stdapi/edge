@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,7 +48,7 @@ func TestSniff_ShortFirstWriteDecidesWithoutWaiting(t *testing.T) {
 			_, err := pc.Peek(1)
 			require.NoError(t, err)
 
-			start := time.Now()
+			start := pausetest.Now(t)
 			got := sniffStreamCandidates(pc, 300*time.Millisecond)
 			elapsed := time.Since(start)
 			if tc.want {
@@ -58,7 +59,7 @@ func TestSniff_ShortFirstWriteDecidesWithoutWaiting(t *testing.T) {
 			if tc.waits {
 				assert.GreaterOrEqual(t, elapsed, 300*time.Millisecond, "a prefix that may still be HTTP waits for more")
 			} else {
-				assert.Less(t, elapsed, 200*time.Millisecond, "decided on the bytes at hand")
+				assert.Less(t, elapsed, 200*time.Millisecond+pausetest.Since(start), "decided on the bytes at hand")
 			}
 		})
 	}

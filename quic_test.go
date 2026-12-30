@@ -38,6 +38,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
 	"github.com/stdapi/edge/internal/netutil"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stdapi/edge/internal/quicsniff"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2643,10 +2644,10 @@ func TestQUIC_SessionCloseCancelsADialToInProgress(t *testing.T) {
 		}
 	}
 	require.NotNil(t, inner)
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, inner.Close())
 	r := <-done
-	assert.Less(t, r.at.Sub(start), flushTimeout, "a closer cancels every dial in progress for its unit")
+	assert.Less(t, r.at.Sub(start), flushTimeout+pausetest.Since(start), "a closer cancels every dial in progress for its unit")
 }
 
 func TestQUIC_HandlerReturnWaitsForItsStreamRelays(t *testing.T) {

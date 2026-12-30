@@ -24,6 +24,7 @@ import (
 
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stdapi/edge/internal/netutil"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -170,12 +171,12 @@ func TestTLSConn_CloseNotifyIsBounded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, client := tlsPipe(t)
-			start := time.Now()
+			start := pausetest.Now(t)
 			err := tc.close(server, client)
 			elapsed := time.Since(start)
 			assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			assert.GreaterOrEqual(t, elapsed, flushTimeout/2, "the close_notify was not attempted")
-			assert.Less(t, elapsed, 2*flushTimeout)
+			assert.Less(t, elapsed, 2*flushTimeout+pausetest.Since(start))
 		})
 	}
 }
@@ -435,9 +436,9 @@ func TestTLSConn_NoCloseNotifyAfterAFailedWrite(t *testing.T) {
 		b, _ := io.ReadAll(client.socket.Conn)
 		raw <- b
 	}()
-	start := time.Now()
+	start := pausetest.Now(t)
 	_ = server.Close()
-	assert.Less(t, time.Since(start), flushTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start))
 	assert.Empty(t, <-raw, "a close_notify followed a failed write")
 }
 
@@ -467,7 +468,7 @@ func TestTLSConn_CloseBoundsAnAlertOfTheReader(t *testing.T) {
 	<-alert.entered
 
 	closed := make(chan struct{})
-	start := time.Now()
+	start := pausetest.Now(t)
 	go func() {
 		_ = server.Close()
 		close(closed)
@@ -477,27 +478,27 @@ func TestTLSConn_CloseBoundsAnAlertOfTheReader(t *testing.T) {
 	case <-time.After(5 * flushTimeout):
 		t.Fatal("Close blocked behind the alert of the reader")
 	}
-	assert.Less(t, time.Since(start), 2*flushTimeout)
+	assert.Less(t, time.Since(start), 2*flushTimeout+pausetest.Since(start))
 	assert.Error(t, <-read)
 }
 
 func TestTLSConn_SetDeadlineKeepsTheBound(t *testing.T) {
 	server, _ := tlsPipe(t)
 	closed := make(chan time.Duration, 1)
-	start := time.Now()
+	start := pausetest.Now(t)
 	go func() {
 		_ = server.Close()
 		closed <- time.Since(start)
 	}()
 	time.Sleep(200 * time.Millisecond)
 	_ = server.SetDeadline(time.Now().Add(4 * flushTimeout))
-	assert.Less(t, <-closed, 2*flushTimeout)
+	assert.Less(t, <-closed, 2*flushTimeout+pausetest.Since(start))
 }
 
 func TestTLSConn_LaterCloseKeepsTheBound(t *testing.T) {
 	server, _ := tlsPipe(t)
 	closed := make(chan time.Duration, 1)
-	start := time.Now()
+	start := pausetest.Now(t)
 	go func() {
 		_ = server.Close()
 		closed <- time.Since(start)
@@ -506,7 +507,7 @@ func TestTLSConn_LaterCloseKeepsTheBound(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		assert.ErrorIs(t, server.Close(), net.ErrClosed)
 	}
-	assert.Less(t, <-closed, flushTimeout*3/2)
+	assert.Less(t, <-closed, flushTimeout*3/2+pausetest.Since(start))
 }
 
 func TestTLSConn_LaterCloseReturnsAfterTheFirst(t *testing.T) {
@@ -633,9 +634,9 @@ func TestBoundedTLSConn_CloseIsBounded(t *testing.T) {
 				go func() { _, _ = server.Write(make([]byte, 64<<20)) }()
 				time.Sleep(200 * time.Millisecond)
 			}
-			start := time.Now()
+			start := pausetest.Now(t)
 			require.NoError(t, server.Close())
-			assert.Less(t, time.Since(start), 3*flushTimeout/2)
+			assert.Less(t, time.Since(start), 3*flushTimeout/2+pausetest.Since(start))
 			if failed {
 				assert.Equal(t, "RST", peerEnd(b, 3*time.Second))
 			}

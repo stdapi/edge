@@ -34,6 +34,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -743,12 +744,12 @@ func TestShutdown_DeadlineBoundsAStuckHandler(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	err = p.Shutdown(ctx)
 	elapsed := time.Since(start)
 
 	assert.True(t, errors.Is(err, context.DeadlineExceeded), "%v", err)
-	assert.Less(t, elapsed, 3*time.Second, "the deadline must bound Shutdown, not the handler")
+	assert.Less(t, elapsed, 3*time.Second+pausetest.Since(start), "the deadline must bound Shutdown, not the handler")
 
 	select {
 	case cerr := <-got:
@@ -822,12 +823,12 @@ func TestShutdown_DeadlineBoundsAStuckHTTP3Handler(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	err = p.Shutdown(ctx)
 	elapsed := time.Since(start)
 
 	assert.True(t, errors.Is(err, context.DeadlineExceeded), "%v", err)
-	assert.Less(t, elapsed, 3*time.Second, "the deadline must bound Shutdown, not the handler")
+	assert.Less(t, elapsed, 3*time.Second+pausetest.Since(start), "the deadline must bound Shutdown, not the handler")
 	select {
 	case err := <-served:
 		assert.True(t, errors.Is(err, ErrProxyClosed), "%v", err)
@@ -1037,10 +1038,10 @@ func TestShutdown_DeadlineClosesTheHTTP3Front(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	err = p.Shutdown(ctx)
 	assert.True(t, errors.Is(err, context.DeadlineExceeded), "%v", err)
-	assert.Less(t, time.Since(start), 3*time.Second, "the deadline must bound Shutdown, not the handler")
+	assert.Less(t, time.Since(start), 3*time.Second+pausetest.Since(start), "the deadline must bound Shutdown, not the handler")
 
 	select {
 	case <-conn.Context().Done():
@@ -1287,12 +1288,12 @@ func TestShutdown_ClosesTunnelsAtTheDeadline(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	err = p.Shutdown(ctx)
 	elapsed := time.Since(start)
 
 	assert.True(t, errors.Is(err, context.DeadlineExceeded), "%v", err)
-	assert.Less(t, elapsed, 3*time.Second, "cutting the tunnel must release the wait promptly")
+	assert.Less(t, elapsed, 3*time.Second+pausetest.Since(start), "cutting the tunnel must release the wait promptly")
 
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	_, err = conn.Read(make([]byte, 1))
@@ -1828,9 +1829,9 @@ func TestClose_EndsTheTLSFrontConnectionsTogether(t *testing.T) {
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 	}
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), flushTimeout*3/2, "the front connections were closed one after the other")
+	assert.Less(t, time.Since(start), flushTimeout*3/2+pausetest.Since(start), "the front connections were closed one after the other")
 }
 
 func TestShutdown_DeadlineClosesAPlainFrontRequest(t *testing.T) {
@@ -1891,9 +1892,9 @@ func TestClose_EndsAnIdleTunnelAtOnce(t *testing.T) {
 		_ = tc.Close()
 	}()
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), flushTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start))
 }
 
 func TestClose_SendsCloseNotifyOnATerminatedHTTPConnection(t *testing.T) {
@@ -2061,9 +2062,9 @@ func TestClose_EndsAForwardedRequest(t *testing.T) {
 				t.Fatal("the request never reached the origin")
 			}
 
-			start := time.Now()
+			start := pausetest.Now(t)
 			require.NoError(t, p.Close())
-			assert.Less(t, time.Since(start), flushTimeout/2)
+			assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start))
 			select {
 			case err := <-got:
 				assert.Error(t, err, "a status reached the client of a request Close ended")
@@ -2089,9 +2090,9 @@ func TestClose_ReturnsAtOnceOnAClosedProxy(t *testing.T) {
 	defer cancel()
 	require.ErrorIs(t, p.Shutdown(ctx), context.DeadlineExceeded)
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), 100*time.Millisecond, "a Close after the first waited again")
+	assert.Less(t, time.Since(start), 100*time.Millisecond+pausetest.Since(start), "a Close after the first waited again")
 }
 
 func TestClose_DoesNotWaitForASessionClosedBeforeIt(t *testing.T) {
@@ -2108,9 +2109,9 @@ func TestClose_DoesNotWaitForASessionClosedBeforeIt(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, waitForSessions(t, p, 1)[0].Close())
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), flushTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start))
 }
 
 func TestClose_AbortsAResponseReturnedAfterIt(t *testing.T) {
@@ -2315,11 +2316,11 @@ func TestClose_EndsAnHTTP2RequestIgnoringItsContext(t *testing.T) {
 	}()
 	<-started
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	go func() { _ = p.Close() }()
 	err := <-got
 	assert.Error(t, err)
-	assert.Less(t, time.Since(start), flushTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start))
 }
 
 func TestClose_ServesNoRequestReadAfterItsStart(t *testing.T) {
@@ -2448,12 +2449,12 @@ func TestClose_EndsAResponseInFlightAtOnce(t *testing.T) {
 					// The flow control windows fill and the writes of the response block.
 					time.Sleep(200 * time.Millisecond)
 				}
-				start := time.Now()
+				start := pausetest.Now(t)
 				// Close waits T at most for the client's FIN in the normal end of its connection.
 				go func() { _ = p.Close() }()
 				_, err = io.Copy(io.Discard, resp.Body)
 				assert.Error(t, err, "the response Close ended reads as complete")
-				assert.Less(t, time.Since(start), 500*time.Millisecond, "the response in flight outlived the requests phase")
+				assert.Less(t, time.Since(start), 500*time.Millisecond+pausetest.Since(start), "the response in flight outlived the requests phase")
 			})
 		}
 	}
@@ -2530,9 +2531,9 @@ func TestShutdown_EndsAnIdleHTTP3FrontAfterItsGoaway(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Shutdown(ctx))
-	assert.Less(t, time.Since(start), 2*time.Second, "the shutdown waited for an idle HTTP/3 connection")
+	assert.Less(t, time.Since(start), 2*time.Second+pausetest.Since(start), "the shutdown waited for an idle HTTP/3 connection")
 	select {
 	case <-conn.Context().Done():
 		var appErr *quic.ApplicationError
@@ -2686,12 +2687,12 @@ func TestServe_CallerTLS12ListenerSendsItsCloseNotifyFirst(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	waitForReturnedHandler(t, <-got)
-	start := time.Now()
+	start := pausetest.Now(t)
 	go func() { _ = p.Close() }()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, err = conn.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
-	require.Less(t, time.Since(start), 500*time.Millisecond, "the close_notify of a normal end comes first")
+	require.Less(t, time.Since(start), 500*time.Millisecond+pausetest.Since(start), "the close_notify of a normal end comes first")
 	assert.Equal(t, byte(tlsAlert), rec.lastRecord(), "the connection ended without a close_notify")
 }
 
@@ -2709,12 +2710,12 @@ func TestShutdown_EndsATLSFrontConnectionThatBeganNoRequest(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			start := time.Now()
+			start := pausetest.Now(t)
 			err = p.Shutdown(ctx)
 			require.NoError(t, err)
 			// The shutdown ends it at its start, and its normal end waits up to flushTimeout for the FIN of
 			// a client that reads nothing.
-			require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond)
+			require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond+pausetest.Since(start))
 		})
 	}
 }
@@ -2738,11 +2739,11 @@ func TestShutdown_EndsATerminatedConnectionThatBeganNoRequest(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	err = p.Shutdown(ctx)
 	require.NoError(t, err)
 	// T to begin a request, then the normal end, its read and discard bounded by T.
-	require.Less(t, time.Since(start), 2*flushTimeout+flushTimeout/2)
+	require.Less(t, time.Since(start), 2*flushTimeout+flushTimeout/2+pausetest.Since(start))
 }
 
 func TestShutdown_ConcurrentCallsReturnOnceItCompleted(t *testing.T) {
@@ -2760,7 +2761,7 @@ func TestShutdown_ConcurrentCallsReturnOnceItCompleted(t *testing.T) {
 		d   time.Duration
 	}
 	out := make(chan res, 2)
-	start := time.Now()
+	start := pausetest.Now(t)
 	for range 2 {
 		go func() {
 			err := p.Shutdown(ctx)
@@ -2770,7 +2771,7 @@ func TestShutdown_ConcurrentCallsReturnOnceItCompleted(t *testing.T) {
 	for range 2 {
 		r := <-out
 		require.NoError(t, r.err)
-		require.Less(t, r.d, 3*time.Second)
+		require.Less(t, r.d, 3*time.Second+pausetest.Since(start))
 	}
 }
 
@@ -2981,14 +2982,14 @@ func TestShutdown_WaitsForAConnectionAcceptedAtItsStart(t *testing.T) {
 	<-started
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Shutdown(ctx))
 	returned := time.Since(start)
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
 	_, err = conn.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
 	ended := time.Since(start)
-	require.GreaterOrEqual(t, returned, ended-50*time.Millisecond, "Shutdown returned before the front connection ended")
+	require.GreaterOrEqual(t, returned, ended-50*time.Millisecond-pausetest.Since(start), "Shutdown returned before the front connection ended")
 }
 
 func TestServe_ReadHeaderTimeoutCountsFromTheAccept(t *testing.T) {
@@ -3248,13 +3249,13 @@ func TestShutdown_EndsAStalledTLSHandshakeAtTWithNoReadHeaderTimeout(t *testing.
 	require.NoError(t, err)
 	defer raw.Close()
 	time.Sleep(50 * time.Millisecond)
-	start := time.Now()
+	start := pausetest.Now(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	require.NoError(t, p.Shutdown(ctx))
 	// The shutdown ends it at its start, and its normal end waits up to flushTimeout for the FIN of a
 	// client that reads nothing.
-	require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond)
+	require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond+pausetest.Since(start))
 	require.Equal(t, "FIN", peerEnd(raw, time.Second), "the shutdown gives a connection with no request its normal end")
 }
 
@@ -3291,11 +3292,11 @@ func TestShutdown_TLSFrontConnectionRecordedAfterTheStartWithNoReadHeaderTimeout
 		time.Sleep(100 * time.Millisecond)
 		close(release)
 	}()
-	start := time.Now()
+	start := pausetest.Now(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	require.NoError(t, p.Shutdown(ctx))
-	require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond)
+	require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond+pausetest.Since(start))
 }
 
 // handshakeInReadConn is a caller's TLS connection with no HandshakeContext, which runs its
@@ -3379,7 +3380,7 @@ func TestClose_EndsAFrontConnectionThatIgnoresItsDeadlines(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(100 * time.Millisecond)
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	closed := make(chan struct{})
 	go func() { _ = p.Close(); close(closed) }()
 	select {
@@ -3387,7 +3388,7 @@ func TestClose_EndsAFrontConnectionThatIgnoresItsDeadlines(t *testing.T) {
 	case <-time.After(3 * flushTimeout):
 		t.Fatal("Close did not return")
 	}
-	assert.Less(t, time.Since(start), flushTimeout+500*time.Millisecond)
+	assert.Less(t, time.Since(start), flushTimeout+500*time.Millisecond+pausetest.Since(start))
 }
 
 func TestShutdown_SecondCallJoinsTheFirst(t *testing.T) {
@@ -3397,7 +3398,7 @@ func TestShutdown_SecondCallJoinsTheFirst(t *testing.T) {
 	require.NoError(t, err)
 	defer c.Close()
 	time.Sleep(100 * time.Millisecond)
-	start := time.Now()
+	start := pausetest.Now(t)
 	shutdown := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
@@ -3409,7 +3410,7 @@ func TestShutdown_SecondCallJoinsTheFirst(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(4 * flushTimeout))
 	_, err = c.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
-	assert.Less(t, time.Since(start), flushTimeout+300*time.Millisecond)
+	assert.Less(t, time.Since(start), flushTimeout+300*time.Millisecond+pausetest.Since(start))
 }
 
 func TestClose_ClosesAFrontConnectionThatHasNoSessionYet(t *testing.T) {

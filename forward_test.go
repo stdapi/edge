@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2/hpack"
@@ -334,9 +335,9 @@ func TestGatedConn_CloseNotifyIsBounded(t *testing.T) {
 	// Bytes under the TLS layer the server never reads, so the close_notify finds the socket
 	// full.
 	writeUntilFull(socket)
-	start := time.Now()
+	start := pausetest.Now(t)
 	_ = client.Close()
-	assert.Less(t, time.Since(start), 2*flushTimeout, "the close_notify waited past T")
+	assert.Less(t, time.Since(start), 2*flushTimeout+pausetest.Since(start), "the close_notify waited past T")
 }
 
 func TestForward_CloseCancelsTheDialsInProgress(t *testing.T) {

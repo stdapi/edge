@@ -27,6 +27,7 @@ import (
 
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stdapi/edge/internal/netutil"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1093,7 +1094,7 @@ func TestTCP_H2TunnelNormalEndIsImmediate(t *testing.T) {
 	returned := make(chan time.Time, 1)
 	p.MustAdd[TCP]("svc.test:7000", func(c *TCPCtx) error {
 		_, _ = c.Client().Write([]byte("bye"))
-		returned <- time.Now()
+		returned <- pausetest.Now(t)
 		return nil
 	})
 	w, r := h2cConnect(t, startProxy(t, p), "svc.test:7000")
@@ -1102,7 +1103,8 @@ func TestTCP_H2TunnelNormalEndIsImmediate(t *testing.T) {
 	b, err := io.ReadAll(r)
 	require.NoError(t, err)
 	assert.Equal(t, "bye", string(b))
-	assert.Less(t, time.Since(<-returned), flushTimeout/2)
+	at := <-returned
+	assert.Less(t, time.Since(at), flushTimeout/2+pausetest.Since(at))
 }
 
 func TestTCP_StartTLSTerminatesAClientHelloAfterTheSniffTimeout(t *testing.T) {
@@ -1185,7 +1187,7 @@ func TestTCP_HandlerErrorResetsOnceTheQueueIsAcknowledged(t *testing.T) {
 	p.MustAdd[TCP](origin, func(c *TCPCtx) error {
 		writeUntilFull(c.Client())
 		_ = c.Client().SetWriteDeadline(time.Time{})
-		returned <- time.Now()
+		returned <- pausetest.Now(t)
 		return errors.New("handler failure")
 	})
 	// A receive buffer of a fixed size grows no further, so the client kernel never takes in
@@ -1387,12 +1389,12 @@ func TestTCP_NormalEndOfATerminatedConnectionGivesTheFINAtOnce(t *testing.T) {
 			require.Equal(t, 200, resp.StatusCode)
 			tc := tls.Client(raw, &tls.Config{ServerName: "review.test", RootCAs: ca.CertPool(), MinVersion: version, MaxVersion: version, NextProtos: []string{"x-review"}})
 			require.NoError(t, tc.Handshake())
-			start := time.Now()
+			start := pausetest.Now(t)
 			_ = raw.SetReadDeadline(time.Now().Add(3 * time.Second))
 			_, _ = io.ReadAll(tc)
 			_, rerr := raw.Read(make([]byte, 1))
 			require.ErrorIs(t, rerr, io.EOF)
-			require.Less(t, time.Since(start), flushTimeout/2, "the FIN waited for the client")
+			require.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "the FIN waited for the client")
 		})
 	}
 }

@@ -32,6 +32,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stdapi/edge/internal/quicsniff"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -198,9 +199,9 @@ func TestTerminate_SessionCloseEndsAStalledClient(t *testing.T) {
 			sess := waitForSessions(t, p, 1)[0]
 			<-full
 
-			start := time.Now()
+			start := pausetest.Now(t)
 			_ = sess.Close()
-			assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2, "Close outlived its deadline")
+			assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2+pausetest.Since(start), "Close outlived its deadline")
 			assert.Eventually(t, func() bool { return len(slices.Collect(p.Sessions())) == 0 },
 				flushTimeout, 10*time.Millisecond, "the session outlived its close")
 		})
