@@ -343,18 +343,8 @@ func splitPacket(b []byte) (packet, []byte, error) {
 	}, b[end:], nil
 }
 
-// ParseLongHeader reads the fields of a long header packet laid out the same way in every
-// QUIC version (RFC 8999), without touching any cryptography. A connection ID past the 20
-// bytes of RFC 9000 is refused.
-func ParseLongHeader(b []byte) (version uint32, dcid, scid []byte, ok bool) {
-	version, dcid, scid, ok = ParseInvariantHeader(b)
-	if !ok || len(dcid) > 20 || len(scid) > 20 {
-		return 0, nil, nil, false
-	}
-	return version, dcid, scid, true
-}
-
-// ParseInvariantHeader is [ParseLongHeader] for any version. It accepts connection IDs of up to
+// ParseInvariantHeader reads the fields of a long header packet laid out the same way in every
+// QUIC version (RFC 8999), without touching any cryptography. It accepts connection IDs of up to
 // 255 bytes, which RFC 8999 section 5.1 allows outside RFC 9000 and RFC 9369.
 func ParseInvariantHeader(b []byte) (version uint32, dcid, scid []byte, ok bool) {
 	if len(b) < 7 || b[0]&0x80 == 0 {

@@ -4759,22 +4759,6 @@ func (c *Conn) onLoop(fn func()) {
 	}
 }
 
-// writeHeaders writes any header block, what answer cannot.
-func (p *fakePeer) writeHeaders(id uint32, end bool, fields ...hpack.HeaderField) error {
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	p.encBuf.Reset()
-	for _, f := range fields {
-		_ = p.enc.WriteField(f)
-	}
-	return p.fr.WriteHeaders(http2.HeadersFrameParam{
-		StreamID:      id,
-		BlockFragment: p.encBuf.Bytes(),
-		EndHeaders:    true,
-		EndStream:     end,
-	})
-}
-
 // peerOn starts a fake peer on srv that runs onHeaders for every HEADERS it reads.
 func peerOn(srv net.Conn, onHeaders func(p *fakePeer, id uint32), settings ...http2.Setting) {
 	go func() {
@@ -4792,16 +4776,6 @@ func peerOn(srv net.Conn, onHeaders func(p *fakePeer, id uint32), settings ...ht
 			}
 		}
 	}()
-}
-
-// openAsync runs Open on a goroutine and hands back the error it ends with.
-func openAsync(c *Conn, req Request) <-chan error {
-	ch := make(chan error, 1)
-	go func() {
-		_, _, err := c.Open(context.Background(), req)
-		ch <- err
-	}()
-	return ch
 }
 
 // stuckConn is a socket whose writes stick until the write deadline in force passes, so a
@@ -5132,10 +5106,6 @@ func wantNothing[T http2.Frame](p *peer, what string) {
 
 func (p *peer) writeSettings(settings ...http2.Setting) {
 	require.NoError(p.t, p.fr.WriteSettings(settings...))
-}
-
-func (p *peer) writeSettingsAck() {
-	require.NoError(p.t, p.fr.WriteSettingsAck())
 }
 
 // writeHeaders sends a header block, END_HEADERS set, on id.

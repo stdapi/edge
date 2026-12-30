@@ -4427,22 +4427,6 @@ func TestConnectUDP_TunnelCloseEndsTheLegsOfItsInnerConnections(t *testing.T) {
 	}
 }
 
-// nameGate blocks the lookup of name until release is closed.
-type nameGate struct {
-	inner   *fakeResolver
-	name    string
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (g *nameGate) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
-	if host == g.name {
-		g.entered <- struct{}{}
-		<-g.release
-	}
-	return g.inner.LookupNetIP(ctx, network, host)
-}
-
 func TestConnectUDP_CleanEndOfTheFrontFailsOnlyTheInnerConnectionsInFlight(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -4889,12 +4873,6 @@ func TestConnectUDP_TunnelCloseTellsItsInnerConnections(t *testing.T) {
 	}
 }
 
-type slowPacketConn struct {
-	*masqueConn
-	n     atomic.Int64
-	delay time.Duration
-}
-
 func TestConnectUDP_CloseDuringAnInnerHandshakeTellsTheClient(t *testing.T) {
 	for _, closeTunnel := range []bool{false, true} {
 		name := "inner"
@@ -4916,9 +4894,8 @@ func TestConnectUDP_CloseDuringAnInnerHandshakeTellsTheClient(t *testing.T) {
 			cc := masqueClient(t, front, proxyCA)
 			mc, _, err := openTunnel(t, cc, front, origin.String(), nil)
 			require.NoError(t, err)
-			pc := &slowPacketConn{masqueConn: mc, delay: 150 * time.Millisecond}
 			// quic.Dial would wait, on a failed dial, for a read of the tunnel to return.
-			client := &quic.Transport{Conn: pc}
+			client := &quic.Transport{Conn: mc}
 			ended := make(chan struct{})
 			go func() {
 				defer close(ended)

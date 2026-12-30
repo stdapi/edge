@@ -2991,22 +2991,6 @@ func TestShutdown_WaitsForAConnectionAcceptedAtItsStart(t *testing.T) {
 	require.GreaterOrEqual(t, returned, ended-50*time.Millisecond, "Shutdown returned before the front connection ended")
 }
 
-// heldPC delays every packet after the first until release, which stretches a handshake.
-type heldPC struct {
-	net.PacketConn
-	n       atomic.Int32
-	release time.Time
-}
-
-func (d *heldPC) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if d.n.Add(1) > 1 {
-		if w := time.Until(d.release); w > 0 {
-			time.Sleep(w)
-		}
-	}
-	return d.PacketConn.WriteTo(b, addr)
-}
-
 func TestServe_ReadHeaderTimeoutCountsFromTheAccept(t *testing.T) {
 	p := testProxy(t, WithReadHeaderTimeout(500*time.Millisecond))
 	p.MustAdd("allowed.test/", okHandler)
@@ -3251,22 +3235,6 @@ func TestServer_ReadHeaderTimeoutFailsATLSFrontConnection(t *testing.T) {
 	_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\n")
 	require.NoError(t, err)
 	require.Equal(t, "RST", peerEnd(conn, 3*time.Second), "the read header timeout is a failed end, with no close_notify")
-}
-
-// delayedWrites delays every write from the from-th one until the time until.
-type delayedWrites struct {
-	net.Conn
-	until time.Time
-	n     int
-	from  int
-}
-
-func (c *delayedWrites) Write(b []byte) (int, error) {
-	c.n++
-	if c.n >= c.from {
-		time.Sleep(time.Until(c.until))
-	}
-	return c.Conn.Write(b)
 }
 
 func TestShutdown_EndsAStalledTLSHandshakeAtTWithNoReadHeaderTimeout(t *testing.T) {
@@ -3525,12 +3493,4 @@ func (l delayAcceptListener) Accept() (net.Conn, error) {
 		l.delay()
 	}
 	return c, err
-}
-
-// slowCloseListener takes 300 ms to close.
-type slowCloseListener struct{ net.Listener }
-
-func (l slowCloseListener) Close() error {
-	time.Sleep(300 * time.Millisecond)
-	return l.Listener.Close()
 }

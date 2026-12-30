@@ -10,9 +10,3 @@ import "unsafe"
 func String(buf []byte) string {
 	return unsafe.String(unsafe.SliceData(buf), len(buf))
 }
-
-// Bytes (unsafe) convert without copy str to a bytes slice value.
-// Since Go strings are immutable, the bytes returned by Bytes must NOT be modified.
-func Bytes(str string) []byte {
-	return unsafe.Slice(unsafe.StringData(str), len(str))
-}

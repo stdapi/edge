@@ -217,7 +217,7 @@ func TestCloseInitial(t *testing.T) {
 			require.NoError(t, pc.SetReadDeadline(time.Now().Add(2*time.Second)))
 			n, client, err := pc.ReadFrom(buf)
 			require.NoError(t, err)
-			version, odcid, scid, ok := quicsniff.ParseLongHeader(buf[:n])
+			version, odcid, scid, ok := quicsniff.ParseInvariantHeader(buf[:n])
 			require.True(t, ok)
 			require.Equal(t, uint32(tc.version), version)
 
@@ -242,8 +242,6 @@ func TestParseInvariantHeader(t *testing.T) {
 	packet = append(packet, byte(len(scid)))
 	packet = append(packet, scid...)
 
-	_, _, _, ok := quicsniff.ParseLongHeader(packet)
-	assert.False(t, ok, "a connection ID past 20 bytes")
 	version, gotDCID, gotSCID, ok := quicsniff.ParseInvariantHeader(packet)
 	require.True(t, ok)
 	assert.Equal(t, uint32(0x1a2a3a4a), version)
@@ -253,31 +251,27 @@ func TestParseInvariantHeader(t *testing.T) {
 	assert.False(t, ok, "a truncated source connection ID")
 }
 
-func TestParseLongHeader(t *testing.T) {
+func TestParseInvariantHeader_Version1(t *testing.T) {
 	dcid := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	scid := []byte{9, 10, 11, 12}
 	packet := append([]byte{0xc3, 0x00, 0x00, 0x00, 0x01, byte(len(dcid))}, dcid...)
 	packet = append(packet, byte(len(scid)))
 	packet = append(packet, scid...)
 
-	version, gotDCID, gotSCID, ok := quicsniff.ParseLongHeader(packet)
+	version, gotDCID, gotSCID, ok := quicsniff.ParseInvariantHeader(packet)
 	require.True(t, ok)
 	assert.Equal(t, quicsniff.Version1, version)
 	assert.Equal(t, dcid, gotDCID)
 	assert.Equal(t, scid, gotSCID)
 
-	_, _, _, ok = quicsniff.ParseLongHeader([]byte{0x43, 0, 0, 0, 1, 0, 0})
+	_, _, _, ok = quicsniff.ParseInvariantHeader([]byte{0x43, 0, 0, 0, 1, 0, 0})
 	assert.False(t, ok, "a short header has no long header fields")
-	_, _, _, ok = quicsniff.ParseLongHeader(packet[:10])
+	_, _, _, ok = quicsniff.ParseInvariantHeader(packet[:10])
 	assert.False(t, ok, "truncated inside the connection ID")
-	tooLong := slices.Clone(packet)
-	tooLong[5] = 21
-	_, _, _, ok = quicsniff.ParseLongHeader(tooLong)
-	assert.False(t, ok, "RFC 9000 caps a connection ID at 20 bytes")
 
 	vn := slices.Clone(packet)
 	vn[1], vn[2], vn[3], vn[4] = 0, 0, 0, 0
-	version, _, _, ok = quicsniff.ParseLongHeader(vn)
+	version, _, _, ok = quicsniff.ParseInvariantHeader(vn)
 	require.True(t, ok, "Version Negotiation keeps the version independent layout")
 	assert.Equal(t, uint32(0), version)
 

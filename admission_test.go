@@ -15,7 +15,7 @@ import (
 
 func target(authority string) Target {
 	host, port := splitHostPort(authority)
-	return Target{Scheme: schemeForPort(port), Host: host, Port: port}.normalized()
+	return normalizedTarget(Target{Scheme: schemeForPort(port), Host: host, Port: port})
 }
 
 func TestAdmission_DefaultIsReject(t *testing.T) {

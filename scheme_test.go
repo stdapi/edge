@@ -739,10 +739,6 @@ func hpIndexing(name, value string) []byte {
 	return slices.Concat([]byte{0x40}, hpackStr(name), hpackStr(value))
 }
 
-func hpNeverIndexed(name, value string) []byte {
-	return slices.Concat([]byte{0x10}, hpackStr(name), hpackStr(value))
-}
-
 func hpSizeUpdate(n uint64) []byte { return hpackInt(0x20, 5, n) }
 
 // hpRequest is a GET for origin.test whose :scheme is encoded as scheme, followed by fields.
