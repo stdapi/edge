@@ -890,6 +890,7 @@ type h2Proxies struct {
 	ca       *CA
 	settings []http2.Setting
 	closeOn  int
+	goAway   bool
 	dials    atomic.Int32
 	ended    chan struct{}
 }
@@ -934,6 +935,10 @@ func (p *h2Proxies) dial(_ context.Context, network, _ string) (net.Conn, error)
 					_ = tc.Close()
 					return
 				}
+				if first && p.goAway {
+					_ = fr.WriteGoAway(0, http2.ErrCodeNo, nil)
+					continue
+				}
 				buf.Reset()
 				_ = enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
 				_ = fr.WriteHeaders(http2.HeadersFrameParam{StreamID: mh.StreamID, BlockFragment: buf.Bytes(), EndHeaders: true})
@@ -971,6 +976,28 @@ func TestChain_StaleH2ConnectionIsRetried(t *testing.T) {
 	require.NoError(t, err, "the dial failed instead of opening a fresh connection")
 	defer func() { _ = second.close() }()
 	assert.EqualValues(t, 2, proxies.dials.Load())
+}
+
+func TestChain_H2ConnectionGoingAwayBeforeItsFirstTunnelIsRetried(t *testing.T) {
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	proxy, err := url.Parse("https://127.0.0.1:443")
+	require.NoError(t, err)
+
+	t.Run("CONNECT", func(t *testing.T) {
+		proxies := &h2Proxies{t: t, ca: ca, goAway: true}
+		conn, err := proxies.dialer(t).connect(t.Context(), proxy, "192.0.2.1:443")
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		assert.EqualValues(t, 2, proxies.dials.Load())
+	})
+	t.Run("CONNECT-UDP", func(t *testing.T) {
+		proxies := &h2Proxies{t: t, ca: ca, goAway: true}
+		stream, err := proxies.dialer(t).connectUDPStream(t.Context(), proxy, "192.0.2.1", "53")
+		require.NoError(t, err)
+		defer func() { _ = stream.close() }()
+		assert.EqualValues(t, 2, proxies.dials.Load())
+	})
 }
 
 func TestChain_FullH2ConnectionOpensAnother(t *testing.T) {
