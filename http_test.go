@@ -6791,6 +6791,32 @@ func TestHTTP_UpstreamBodyClosedEarlyResetsTheOrigin(t *testing.T) {
 	require.Equal(t, "RST", got, "an upstream request whose response was not read to its end got a clean end")
 }
 
+func TestHTTP_FailedRequestBodyResetsTheOrigin(t *testing.T) {
+	origin, ended := rawHTTPOrigin(t, true)
+	tr := DefaultTransport()
+	tr.DialContext = pinnedDialer(origin)
+	p := testProxy(t, WithTransport(tr))
+	p.MustAdd("allowed.test/", func(c *HTTPCtx) (*http.Response, error) {
+		req := c.Request()
+		pr, pw := io.Pipe()
+		req.Body, req.ContentLength = pr, -1
+		if _, err := c.ForwardRequest(req); err != nil {
+			return nil, err
+		}
+		// The origin has written its part of the response. A write after the reset would take
+		// the error its read is to report.
+		_ = pw.CloseWithError(errors.New("body failed"))
+		// The context of the request is alive when the origin reads the end.
+		return Text(http.StatusTeapot, <-ended), nil
+	})
+	resp, err := proxyClient(startProxy(t, p), nil).Post("http://allowed.test/", "text/plain", nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "RST", string(got), "the origin read a clean end of a request whose body failed")
+}
+
 func TestHTTP_UpstreamBodyClosedEarlyResetsATLSOrigin(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)

@@ -269,6 +269,20 @@ func (c *HTTPCtx) ForwardRequest(r *http.Request) (*http.Response, error) {
 			fillTrailer(out.Trailer, cr.Trailer)
 		}
 	}
+	if out.Body != nil && out.Body != http.NoBody {
+		sent, ok := out.Body.(interface {
+			track(*atomic.Pointer[gatedConn], *atomic.Uint64)
+		})
+		if !ok {
+			b := &sentBody{ReadCloser: out.Body}
+			sent, out.Body = b, b
+		}
+		if record != nil {
+			sent.track(&record.conn, &record.gen)
+		} else {
+			sent.track(&inflight.g, &inflight.gen)
+		}
+	}
 	var resp *http.Response
 	if relay == nil {
 		if record != nil {
@@ -680,6 +694,7 @@ type clientBody struct {
 	// trailer is the trailer of the forwarded request, filled from the client's at the end of
 	// the body.
 	trailer http.Header
+	bodyExchange
 	// remaining is negative when the request declares no Content-Length.
 	remaining int64
 	malformed atomic.Bool
@@ -737,6 +752,7 @@ func readEmptyBody(body io.Reader) error {
 }
 
 func (b *clientBody) Read(p []byte) (int, error) {
+	b.begin()
 	n, err := b.ReadCloser.Read(p)
 	if b.remaining >= 0 {
 		b.remaining -= int64(n)
@@ -756,6 +772,7 @@ func (b *clientBody) Read(p []byte) (int, error) {
 	case isMalformedBody(err):
 		b.malformed.Store(true)
 	}
+	b.finish(err)
 	return n, err
 }
 
@@ -776,6 +793,49 @@ func validFieldNames(h http.Header) bool {
 		}
 	}
 	return true
+}
+
+// bodyExchange is embedded in the body of a request sent upstream. A read that fails abandons
+// the exchange of its HTTP/1.1 connection, which the transport then closes, often before the
+// context of the request ends.
+type bodyExchange struct {
+	// conn and gen are those of the trace, which a later round trip may reuse, so the exchange
+	// is taken from them at the first read.
+	conn     *atomic.Pointer[gatedConn]
+	gen      *atomic.Uint64
+	g        *gatedConn
+	exchange uint64
+	begun    bool
+}
+
+func (e *bodyExchange) track(conn *atomic.Pointer[gatedConn], gen *atomic.Uint64) {
+	e.conn, e.gen = conn, gen
+}
+
+func (e *bodyExchange) begin() {
+	if !e.begun {
+		e.begun = true
+		e.g, e.exchange = e.conn.Load(), e.gen.Load()
+	}
+}
+
+func (e *bodyExchange) finish(err error) {
+	if err != nil && err != io.EOF && e.g != nil {
+		e.g.settle(e.exchange, exOpen, exAbandoned)
+	}
+}
+
+// sentBody is a request body that embeds no bodyExchange of its own.
+type sentBody struct {
+	io.ReadCloser
+	bodyExchange
+}
+
+func (b *sentBody) Read(p []byte) (int, error) {
+	b.begin()
+	n, err := b.ReadCloser.Read(p)
+	b.finish(err)
+	return n, err
 }
 
 // continueBody closes started once the first read of a request body returns. net/http writes

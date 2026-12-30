@@ -374,6 +374,19 @@ func (g *messageGate) noteReset(err error) {
 	}
 }
 
+// requestGate is the messageGate of a request body.
+type requestGate struct {
+	bodyExchange
+	messageGate
+}
+
+func (g *requestGate) Read(b []byte) (int, error) {
+	g.begin()
+	n, err := g.messageGate.Read(b)
+	g.finish(err)
+	return n, err
+}
+
 func (g *messageGate) Close() error {
 	if g.keep {
 		return nil
@@ -528,9 +541,17 @@ type callReply struct {
 // sendBody is the request stream of an open call as the upstream transport reads it. The
 // transport closes it once it stops reading, the only sign of an origin that ended a response
 // the handler does not read.
-type sendBody struct{ call *grpcCall }
+type sendBody struct {
+	call *grpcCall
+	bodyExchange
+}
 
-func (b *sendBody) Read(p []byte) (int, error) { return b.call.toOrigin.Read(p) }
+func (b *sendBody) Read(p []byte) (int, error) {
+	b.begin()
+	n, err := b.call.toOrigin.Read(p)
+	b.finish(err)
+	return n, err
+}
 
 func (b *sendBody) Close() error {
 	if !b.call.post(callEvent{kind: evOriginStopped}) {
@@ -814,7 +835,7 @@ func (c *GRPCCtx) Forward() error {
 		// The transport keeps reading the body after Forward returns, so the gate is its
 		// own allocation and the request is handed back as it was.
 		body := req.Body
-		gate := &messageGate{r: body, admit: route.admitted, end: end}
+		gate := &requestGate{messageGate: messageGate{r: body, admit: route.admitted, end: end}}
 		switch client := c.http.r.client; {
 		case client != nil && client.ProtoMajor == 1:
 			// The Close of an HTTP/1.1 server body reads it to its end, which a call never reaches
