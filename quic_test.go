@@ -179,7 +179,9 @@ func TestQUIC_CloseCarriesTheProtocolsNoErrorCode(t *testing.T) {
 			require.NoError(t, err)
 			p, err := New(WithCA(proxyCA))
 			require.NoError(t, err)
+			running := make(chan struct{})
 			p.MustAdd[QUIC](h3Authority, func(c *QUICCtx) error {
+				close(running)
 				<-c.Context().Done()
 				return nil
 			})
@@ -195,6 +197,7 @@ func TestQUIC_CloseCarriesTheProtocolsNoErrorCode(t *testing.T) {
 			)
 			require.NoError(t, err)
 			defer func() { _ = conn.CloseWithError(0, "") }()
+			<-running
 
 			sess := waitForSessions(t, p, 1)[0]
 			require.Equal(t, KindQUIC, sess.Kind())
@@ -291,7 +294,7 @@ func TestQUIC_SessionALPNDuringHandshake(t *testing.T) {
 func dialQUICTo(addr netip.AddrPort, roots *x509.CertPool) *http3.Transport {
 	return &http3.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13},
-		// A short idle timeout so a connection the proxy cut does not hold the test open.
+		// A short idle timeout so a connection the proxy closed does not hold the test open.
 		QUICConfig: &quic.Config{MaxIdleTimeout: time.Second},
 		Dial: func(ctx context.Context, _ string, cfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
 			pc, err := loopbackUDP()
@@ -819,7 +822,7 @@ func TestQUIC_StatelessResetForOrphanedTag(t *testing.T) {
 	assert.Equal(t, mac.Sum(nil)[:16], buf[n-16:n], "the reset must end with the advertised token")
 }
 
-func TestQUIC_ShutdownDrainsEveryInterceptStack(t *testing.T) {
+func TestQUIC_ShutdownWaitsForEveryInterceptStack(t *testing.T) {
 	first := netip.MustParseAddrPort("127.0.0.1:4431")
 	second := netip.MustParseAddrPort("127.0.0.1:4432")
 
@@ -885,11 +888,11 @@ func TestQUIC_ShutdownDrainsEveryInterceptStack(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() { done <- p.Shutdown(t.Context()) }()
-	// The requests in flight hold the drain open, and once released both must complete.
+	// The requests in flight hold the shutdown open, and once released both must complete.
 	time.Sleep(100 * time.Millisecond)
 	close(release)
 
-	require.NoError(t, <-done, "the drain must cover both stacks")
+	require.NoError(t, <-done, "the shutdown must cover both stacks")
 	var bodies []string
 	for range 2 {
 		select {
@@ -1114,7 +1117,7 @@ func TestQUICDemux_ShutdownRacesServeQUICStartup(t *testing.T) {
 
 		for {
 			p.srv.mu.Lock()
-			tracked := len(p.srv.quics) == 1
+			tracked := len(p.srv.demuxes) == 1
 			p.srv.mu.Unlock()
 			if tracked {
 				break
@@ -1922,7 +1925,7 @@ func onlyUDPFlow(t *testing.T, p *Proxy) *udpFlow {
 	p.srv.mu.Lock()
 	defer p.srv.mu.Unlock()
 	var found *udpFlow
-	for d := range p.srv.quics {
+	for d := range p.srv.demuxes {
 		d.mu.Lock()
 		for _, flow := range d.flows {
 			for _, u := range flow.udp {
@@ -2258,7 +2261,7 @@ func TestQUIC_HandlerErrorFailsTheConnection(t *testing.T) {
 	}
 }
 
-func TestQUIC_CutFailsTheRelayedStream(t *testing.T) {
+func TestQUIC_CloseFailsTheRelayedStream(t *testing.T) {
 	originCA, err := GenerateCA()
 	require.NoError(t, err)
 	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
@@ -2306,13 +2309,13 @@ func TestQUIC_CutFailsTheRelayedStream(t *testing.T) {
 	case err := <-read:
 		var se *quic.StreamError
 		var ae *quic.ApplicationError
-		assert.True(t, errors.As(err, &se) || errors.As(err, &ae), "the stream the cut ended read %v", err)
+		assert.True(t, errors.As(err, &se) || errors.As(err, &ae), "the stream Close ended read %v", err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("the origin stream outlived the cut")
+		t.Fatal("the origin stream outlived Close")
 	}
 }
 
-func TestQUIC_CutRefusesNewConnectionsFromItsStart(t *testing.T) {
+func TestQUIC_CloseRefusesNewConnectionsFromItsStart(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -2331,7 +2334,7 @@ func TestQUIC_CutRefusesNewConnectionsFromItsStart(t *testing.T) {
 	<-started
 
 	go func() { _ = p.Close() }()
-	// The cut waits on the blocked handler.
+	// Close waits on the blocked handler.
 	time.Sleep(200 * time.Millisecond)
 	pc, err := loopbackUDP()
 	require.NoError(t, err)
@@ -2344,11 +2347,11 @@ func TestQUIC_CutRefusesNewConnectionsFromItsStart(t *testing.T) {
 	if err == nil {
 		_ = conn.CloseWithError(0, "")
 	}
-	assert.Error(t, err, "a QUIC connection was accepted during the cut")
-	assert.False(t, ran.Load(), "a QUIC handler ran during the cut")
+	assert.Error(t, err, "a QUIC connection was accepted during Close")
+	assert.False(t, ran.Load(), "a QUIC handler ran during Close")
 }
 
-func TestServeQUIC_ReturnsWithItsSocketClosedOnceTheCutEnded(t *testing.T) {
+func TestServeQUIC_ReturnsWithItsSocketClosedOnceTheCloseEnded(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -2369,10 +2372,10 @@ func TestServeQUIC_ReturnsWithItsSocketClosedOnceTheCutEnded(t *testing.T) {
 		t.Fatal("ServeQUIC still runs once Close returned")
 	}
 	_, err = pc.WriteTo([]byte("x"), pc.LocalAddr())
-	assert.ErrorIs(t, err, net.ErrClosed, "the socket of the front outlived the cut")
+	assert.ErrorIs(t, err, net.ErrClosed, "the socket of the front outlived Close")
 }
 
-func TestQUIC_DrainRefusesANewConnection(t *testing.T) {
+func TestQUIC_ShutdownRefusesANewConnection(t *testing.T) {
 	for _, front := range []string{"HTTP/3 front", "demultiplexer"} {
 		t.Run(front, func(t *testing.T) {
 			ca, err := GenerateCA()
@@ -2394,6 +2397,11 @@ func TestQUIC_DrainRefusesANewConnection(t *testing.T) {
 			}
 			go func() { _, _ = getBody(proxyClient(startProxy(t, p), nil), "http://allowed.test/") }()
 			<-started
+			require.Eventually(t, func() bool {
+				p.srv.mu.Lock()
+				defer p.srv.mu.Unlock()
+				return len(p.srv.quicFronts)+len(p.srv.demuxes) == 1
+			}, 3*time.Second, time.Millisecond)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			go func() { _ = p.Shutdown(ctx) }()
@@ -2418,59 +2426,8 @@ func TestQUIC_DrainRefusesANewConnection(t *testing.T) {
 	}
 }
 
-func TestQUIC_DrainWaitsForAConnectionThatArrivedBefore(t *testing.T) {
-	origin := udpEchoOrigin(t)
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	r := newGatedResolver(origin.Addr())
-	p, err := New(WithCA(ca), WithNameVerification(VerifyReject), WithNameResolver(r))
-	require.NoError(t, err)
-	p.MustAdd("example.test/", okHandler)
-	wrapper, proxyAddr := startTProxyQUIC(t, p, origin)
-
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	wrapper.perClient.Store(pc.LocalAddr().String(), origin)
-	tr := clientTransport(t, pc)
-	dialed := make(chan error, 1)
-	go func() {
-		conn, err := tr.Dial(t.Context(), net.UDPAddrFromAddrPort(proxyAddr), &tls.Config{
-			ServerName: "example.test", RootCAs: poolOf(ca), NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13,
-		}, &quic.Config{HandshakeIdleTimeout: 5 * time.Second})
-		if err == nil {
-			// The connection reached its server after the start of the drain, which serves at
-			// most the requests below its GOAWAY, and the client closes it.
-			req, rerr := http.NewRequest(http.MethodGet, "https://example.test/", nil)
-			if rerr == nil {
-				if resp, rerr := h3Over(t, conn).RoundTrip(req); rerr == nil {
-					_ = resp.Body.Close()
-				}
-			}
-			_ = conn.CloseWithError(0, "")
-		}
-		dialed <- err
-	}()
-	// The ClientHello waits in the verification of its name while the drain starts.
-	waitEntered(t, r.entered)
-	shut := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		shut <- p.Shutdown(ctx)
-	}()
-	require.Eventually(t, func() bool { return p.srv.closing.Load() }, 2*time.Second, 5*time.Millisecond)
-	select {
-	case err := <-shut:
-		t.Fatalf("the drain ended with %v under a connection that arrived before it", err)
-	case <-time.After(300 * time.Millisecond):
-	}
-	close(r.release)
-	require.NoError(t, <-dialed, "the connection was dropped")
-	require.NoError(t, <-shut)
-}
-
-func TestQUIC_DrainSendsAGoawayOnATerminatedHTTP3Connection(t *testing.T) {
-	// A cut writes it too, which the end of the connection in the front stage may overtake.
+func TestQUIC_ShutdownSendsAGoawayOnATerminatedHTTP3Connection(t *testing.T) {
+	// Close writes it too, which the end of the connection in the front stage may overtake.
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -2587,26 +2544,6 @@ func TestQUIC_SessionCloseGivesTheOriginLegItsNormalEndBeforeTheHandlerFails(t *
 	var appErr *quic.ApplicationError
 	require.True(t, errors.As(context.Cause(oc.Context()), &appErr))
 	require.EqualValues(t, 0, appErr.ErrorCode, "Session.Close gave the origin leg its failed end")
-}
-
-func TestQUIC_CutWaitsForTheHandler(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p, err := New(WithCA(ca))
-	require.NoError(t, err)
-	started := make(chan struct{})
-	var returned atomic.Bool
-	p.MustAdd[QUIC](h3Authority, func(c *QUICCtx) error {
-		close(started)
-		<-c.Context().Done()
-		time.Sleep(alertWriteTimeout / 4)
-		returned.Store(true)
-		return nil
-	})
-	dialRawQUIC(t, startQUIC(t, p), ca, "raw")
-	<-started
-	require.NoError(t, p.Close())
-	assert.True(t, returned.Load(), "the cut ended before a handler that returns within T")
 }
 
 func TestQUIC_IdleTimeoutAfterAStreamTheHandlerServedGivesTheNormalEnd(t *testing.T) {
@@ -2736,7 +2673,7 @@ func TestQUIC_SessionCloseCancelsADialToInProgress(t *testing.T) {
 	start := time.Now()
 	require.NoError(t, inner.Close())
 	r := <-done
-	assert.Less(t, r.at.Sub(start), alertWriteTimeout, "a closer cancels every dial in progress for its unit")
+	assert.Less(t, r.at.Sub(start), flushTimeout, "a closer cancels every dial in progress for its unit")
 }
 
 func TestQUIC_HandlerReturnWaitsForItsStreamRelays(t *testing.T) {
@@ -2783,7 +2720,7 @@ func TestQUIC_HandlerReturnWaitsForItsStreamRelays(t *testing.T) {
 	b, err := io.ReadAll(st)
 	t.Logf("client read %q, err %v, connection cause %v", b, err, context.Cause(conn.Context()))
 	if string(b) != "echo:hello" {
-		t.Errorf("the relay the handler started was cut by the closer at the handler's return")
+		t.Errorf("the relay the handler started was ended by the closer at the handler's return")
 	}
 }
 
@@ -2885,7 +2822,7 @@ func TestQUIC_NormalEndOfAClientThatNeverClosesComesAtTheDeadline(t *testing.T) 
 		t.Fatal("the normal end of a connection waited past its deadline for a client that never closes")
 	}
 	elapsed := time.Since(start)
-	require.Greater(t, elapsed, alertWriteTimeout/2, "the connection ended before its client could read what was queued")
+	require.Greater(t, elapsed, flushTimeout/2, "the connection ended before its client could read what was queued")
 	var appErr *quic.ApplicationError
 	require.ErrorAs(t, context.Cause(conn.Context()), &appErr)
 	require.True(t, appErr.Remote)

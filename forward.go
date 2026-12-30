@@ -49,12 +49,10 @@ type forwarder struct {
 	shared struct{ http, https *upstreamPool }
 	pools  *simplelru.LRU[poolKey, *upstreamPool]
 	// retired keeps the last pools the LRU evicted, to which their connections in flight
-	// return, so the pool stage of the cut ends those as idle connections. Guarded by mu.
+	// return, so close ends those as idle connections. Guarded by mu.
 	retired     [maxPools]*upstreamPool
 	retiredNext int
 	mu          sync.Mutex
-	// closed runs close once, and a later or concurrent call returns once it has ended.
-	closed sync.Once
 }
 
 // poolKey includes the proxy, as the key of net/http does, so a request through another
@@ -125,7 +123,7 @@ type gatedConn struct {
 	inflight atomic.Value
 	waiter   atomic.Pointer[chan struct{}]
 	// exchange is the generation of that request, shifted by exBits, and its state. A close
-	// while it failed resets the connection, docs/lifecycle.md End forms, Upstream request.
+	// while it failed resets the connection.
 	// The generation keeps a late hook or body of an earlier request off the next one.
 	exchange atomic.Uint64
 	// alpn is the protocol a connection over TLS negotiated, alpnH1 or alpnH2, once a request
@@ -290,12 +288,12 @@ func (c *gatedConn) ReadFrom(r io.Reader) (int64, error) {
 // CloseWrite forwards the half-close, which the embedded net.Conn does not promote.
 func (c *gatedConn) CloseWrite() error { return closeWrite(c.Conn) }
 
-// SetWriteDeadline caps a deadline at alertWriteTimeout from now. Go's transport sets none on
+// SetWriteDeadline caps a deadline at flushTimeout from now. Go's transport sets none on
 // its connections, crypto/tls gives its close_notify five seconds, and a connection a 101 hands
 // over is written through a body that sets none.
 func (c *gatedConn) SetWriteDeadline(t time.Time) error {
 	if !t.IsZero() {
-		if bound := time.Now().Add(alertWriteTimeout); t.After(bound) {
+		if bound := time.Now().Add(flushTimeout); t.After(bound) {
 			t = bound
 		}
 	}
@@ -363,7 +361,6 @@ func gateReuse(info httptrace.GotConnInfo, done <-chan struct{}) {
 	g.awaitRead(done)
 }
 
-// closeIdle leaves a connection in flight open until [Transport.IdleConnTimeout].
 func (u *upstreamPool) closeIdle() {
 	u.h1.CloseIdleConnections()
 	if u.h2 != nil {
@@ -401,11 +398,7 @@ func newForwarder(p *Proxy) (*forwarder, error) {
 	return f, nil
 }
 
-func (f *forwarder) close() { f.closed.Do(f.closeOnce) }
-
-func (f *forwarder) closeOnce() {
-	// The pools and the chained connections under them share one T, I4.
-	deadline := time.Now().Add(alertWriteTimeout)
+func (f *forwarder) close(cs cause, deadline time.Time) {
 	f.mu.Lock()
 	pools := f.pools.Values()
 	for _, pool := range f.retired {
@@ -414,8 +407,6 @@ func (f *forwarder) closeOnce() {
 		}
 	}
 	f.mu.Unlock()
-	// quic-go closes the pooled HTTP/3 connections itself, through exits it may block on, so
-	// the exits get the deadline first and the wait for the pools ends with it.
 	f.up.armExits(deadline)
 	var wg sync.WaitGroup
 	wg.Go(f.shared.http.close)
@@ -429,7 +420,7 @@ func (f *forwarder) closeOnce() {
 		close(closed)
 	}()
 	waitUntil(closed, deadline)
-	f.up.close(deadline)
+	f.up.close(cs, deadline)
 }
 
 // poolFor returns the pool of req, through the proxy [Transport.Proxy] selects, called with

@@ -6436,7 +6436,7 @@ func BenchmarkForwardWithBody(b *testing.B) {
 	}
 }
 
-func TestHTTP_ForwardRequestAfterTheCutReachesNoOrigin(t *testing.T) {
+func TestHTTP_ForwardRequestAfterTheCloseReachesNoOrigin(t *testing.T) {
 	var hits atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
@@ -6467,7 +6467,7 @@ func TestHTTP_ForwardRequestAfterTheCutReachesNoOrigin(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	close(release)
 	assert.ErrorIs(t, <-forwarded, net.ErrClosed)
-	assert.Zero(t, hits.Load(), "an upstream request sent after the cut reached the origin")
+	assert.Zero(t, hits.Load(), "an upstream request sent after Close reached the origin")
 }
 
 // rawHTTPOrigin answers each request on its one connection with a response that stops after
@@ -6499,7 +6499,7 @@ func rawHTTPOrigin(t *testing.T, partial bool) (string, <-chan string) {
 }
 
 func TestHTTP_UpstreamRequestCanceledMidResponseIsReset(t *testing.T) {
-	for _, how := range []string{"cut", "client gone"} {
+	for _, how := range []string{"Proxy.Close", "client gone"} {
 		t.Run(how, func(t *testing.T) {
 			origin, ended := rawHTTPOrigin(t, true)
 			tr := DefaultTransport()
@@ -6516,7 +6516,7 @@ func TestHTTP_UpstreamRequestCanceledMidResponseIsReset(t *testing.T) {
 			require.NoError(t, err)
 			_, err = io.ReadFull(resp.Body, make([]byte, len("partial")))
 			require.NoError(t, err)
-			if how == "cut" {
+			if how == "Proxy.Close" {
 				require.NoError(t, p.Close())
 			} else {
 				_ = conn.Close()
@@ -6539,7 +6539,7 @@ func TestHTTP_UpstreamConnectionAfterACompleteExchangeEndsCleanly(t *testing.T) 
 	assert.Equal(t, "FIN", <-ended)
 }
 
-// cutUpstream forwards a request of proto the origin keeps open, cuts the proxy and returns how
+// cutUpstream forwards a request of proto the origin keeps open, closes the proxy and returns how
 // the origin read the end.
 func cutUpstream(t *testing.T, proto string) error {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -6654,7 +6654,7 @@ func TestHTTP_SessionCloseCancelsTheUpstreamRequestOfAnHTTP11Request(t *testing.
 	start := time.Now()
 	require.NoError(t, sess.Close())
 	// The upstream request ends with the request closer, before the normal end of the connection.
-	assert.Less(t, (<-ended).Sub(start), alertWriteTimeout/2)
+	assert.Less(t, (<-ended).Sub(start), flushTimeout/2)
 }
 
 func TestHTTP_UpgradeFieldOnHTTP10After1xx(t *testing.T) {
@@ -6843,8 +6843,8 @@ func TestHTTP_UpstreamBodyClosedEarlyResetsATLSOrigin(t *testing.T) {
 	require.NotErrorIs(t, err, io.EOF, "the origin read a close_notify for an upstream request whose response was not read to its end")
 }
 
-func TestHTTP_CutResetsTheHTTP11UpstreamOfAnHTTP2Client(t *testing.T) {
-	for _, how := range []string{"cut", "client reset"} {
+func TestHTTP_CloseResetsTheHTTP11UpstreamOfAnHTTP2Client(t *testing.T) {
+	for _, how := range []string{"Proxy.Close", "client reset"} {
 		t.Run(how, func(t *testing.T) {
 			origin, ended := rawHTTPOrigin(t, true)
 			tr := DefaultTransport()
@@ -6884,7 +6884,7 @@ func TestHTTP_CutResetsTheHTTP11UpstreamOfAnHTTP2Client(t *testing.T) {
 					break loop
 				}
 			}
-			if how == "cut" {
+			if how == "Proxy.Close" {
 				go func() { _ = p.Close() }()
 			} else {
 				require.NoError(t, fr.WriteRSTStream(1, http2.ErrCodeCancel))

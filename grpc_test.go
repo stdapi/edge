@@ -109,7 +109,7 @@ func grpcH2Proxy(t *testing.T, origin *httptest.Server) (*Proxy, string, *http.C
 	return p, originHost(originURL), h2Client(startProxy(t, p), ca.CertPool())
 }
 
-func TestKindGRPC_CutResetsTheHTTP11UpstreamOfAnHTTP2Client(t *testing.T) {
+func TestKindGRPC_CloseResetsTheHTTP11UpstreamOfAnHTTP2Client(t *testing.T) {
 	originCA, err := GenerateCA()
 	require.NoError(t, err)
 	leaf, err := originCA.Leaf("127.0.0.1")
@@ -156,7 +156,7 @@ func TestKindGRPC_CutResetsTheHTTP11UpstreamOfAnHTTP2Client(t *testing.T) {
 	go func() { _ = p.Close() }()
 	got := <-ended
 	t.Logf("origin read %s", got)
-	require.Equal(t, "RST", got, "the HTTP/1.1 origin of a gRPC call the cut ended read a clean end")
+	require.Equal(t, "RST", got, "the HTTP/1.1 origin of a gRPC call Close ended read a clean end")
 }
 
 func TestKindGRPC_SendSubstitutesTheMessage(t *testing.T) {

@@ -48,24 +48,20 @@ func (p *Proxy) ServeTransparent(ln net.Listener) error {
 }
 
 func (p *Proxy) acceptEach(ln net.Listener, serve func(net.Conn) error, closed string) error {
-	// A refused registration means a shutdown started; accepting would run a loop nothing
-	// ever closes.
-	if !p.srv.tryTrackListener(&ln) {
-		// As net/http's Serve does.
+	if !p.srv.trackListener(&ln) {
 		_ = ln.Close()
 		return ErrProxyClosed
 	}
-	defer p.srv.untrackListener(&ln)
+	defer untrack(p.srv, p.srv.listeners, &ln)
 
 	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if p.srv.closing.Load() {
+			if p.srv.stopping.Load() {
 				return ErrProxyClosed
 			}
 			if temporaryAccept(err) {
-				// Back off instead of spinning on it.
 				delay = min(max(2*delay, 5*time.Millisecond), time.Second)
 				time.Sleep(delay)
 				continue
@@ -75,8 +71,7 @@ func (p *Proxy) acceptEach(ln net.Listener, serve func(net.Conn) error, closed s
 		}
 		delay = 0
 
-		// Tracked at its accept, so a drain that starts before its goroutine runs serves it.
-		if !p.srv.tryTrack(conn) {
+		if !p.srv.trackConn(conn) {
 			abort(conn)
 			continue
 		}
@@ -90,44 +85,39 @@ func (p *Proxy) acceptEach(ln net.Listener, serve func(net.Conn) error, closed s
 
 // ServeConn serves one already accepted connection as if it had been transparently
 // redirected. It takes ownership of conn and closes it when done. It returns once the
-// connection ended: [ErrProxyClosed] when called after [Proxy.Shutdown] or [Proxy.Close]
-// started or once a cut ended it, nil when a normal cause such as [Session.Close] or a refusal
-// ended it, and otherwise the error that ended it.
+// connection ended: [ErrProxyClosed] when called after [Proxy.Shutdown] or [Proxy.Close], or
+// once [Proxy.Close] ended it, nil when it ended normally, such as by [Session.Close], a
+// graceful shutdown or a refusal, and otherwise the error that ended it.
 func (p *Proxy) ServeConn(conn net.Conn) error {
-	if !p.srv.tryTrack(conn) {
+	if !p.srv.trackConn(conn) {
 		abort(conn)
 		return ErrProxyClosed
 	}
 	var sess *Session
 	err := p.serveRedirectedAs(conn, &sess)
-	if p.srv.cutting() {
-		// The error a handler returns on the end of its context is the cut's.
-		return ErrProxyClosed
-	}
-	if sess != nil {
-		switch c := sess.end.first(); {
-		case c == causeCut:
-			err = ErrProxyClosed
-		case c != causeNone && !c.failed():
-			err = nil
+	if sess == nil {
+		if p.srv.stopping.Load() {
+			return ErrProxyClosed
 		}
+		return err
+	}
+	switch c := sess.end.first(); {
+	case c == causeClosed && p.srv.isClosed():
+		return ErrProxyClosed
+	case c != causeNone && !c.failed():
+		return nil
 	}
 	return err
 }
 
-// serveRedirected serves a redirected connection [server.tryTrack] admitted, and untracks it.
 func (p *Proxy) serveRedirected(conn net.Conn) error { return p.serveRedirectedAs(conn, nil) }
 
-// serveRedirectedAs is serveRedirected, which sets *registered to the session it registers when
-// registered is not nil.
 func (p *Proxy) serveRedirectedAs(conn net.Conn, registered **Session) error {
 	defer func() {
 		_ = conn.Close()
-		p.srv.untrack(conn)
+		untrack(p.srv, p.srv.conns, conn)
 	}()
 
-	// The session context ends with the session, by its closer or its end, and a drain leaves
-	// it running.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -142,8 +132,6 @@ func (p *Proxy) serveRedirectedAs(conn net.Conn, registered **Session) error {
 		origin = redirectedTo(addr, conn.LocalAddr())
 	}
 	if !origin.IsValid() {
-		// Behind TPROXY the lookup has nothing to answer and the guard above would refuse
-		// the socket's own address, the one place the destination actually is.
 		if tc, ok := conn.(interface{ divertedTo() (netip.AddrPort, bool) }); ok {
 			if diverted, ok := tc.divertedTo(); ok {
 				origin = diverted
@@ -157,7 +145,6 @@ func (p *Proxy) serveRedirectedAs(conn net.Conn, registered **Session) error {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		// A peer reset before the first byte, the connection closed with it.
 		return err
 	}
 	if p.fromItself(conn.RemoteAddr(), conn.LocalAddr(), origin) {
@@ -185,14 +172,14 @@ func (p *Proxy) serveTransparentTLS(ctx context.Context, cancel context.CancelFu
 	sess.cancel = cancel
 	sess.transparent = true
 	sess.setUpstream(origin)
-	if !p.srv.registerSession(sess, (*pendingSocket)(conn)) {
+	if !p.srv.registerConn(sess, conn.Conn, (*pendingSocket)(conn)) {
 		conn.Abort()
 		return ErrProxyClosed
 	}
 	if registered != nil {
 		*registered = sess
 	}
-	defer p.srv.untrackEnded(sess)
+	defer p.srv.finish(sess, conn)
 	return p.terminate(ctx, conn, sess)
 }
 
@@ -212,14 +199,14 @@ func (p *Proxy) serveTransparentPlain(ctx context.Context, cancel context.Cancel
 	sess.cancel = cancel
 	sess.transparent = true
 	sess.setUpstream(origin)
-	if !p.srv.registerSession(sess, (*pendingSocket)(conn)) {
+	if !p.srv.registerConn(sess, conn.Conn, (*pendingSocket)(conn)) {
 		conn.Abort()
 		return ErrProxyClosed
 	}
 	if registered != nil {
 		*registered = sess
 	}
-	defer p.srv.untrackEnded(sess)
+	defer p.srv.finish(sess, conn)
 	if silent {
 		return p.serveSilent(ctx, conn, sess)
 	}

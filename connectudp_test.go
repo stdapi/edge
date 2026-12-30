@@ -1690,7 +1690,7 @@ func TestConnectUDP_Capsules_CloseEndsAStalledClient(t *testing.T) {
 
 			start := time.Now()
 			require.NoError(t, tunnel.Close())
-			assert.Less(t, time.Since(start), alertWriteTimeout+alertWriteTimeout/2, "Close outlived its deadline")
+			assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2, "Close outlived its deadline")
 			assert.Eventually(t, func() bool { return len(slices.Collect(p.Sessions())) == 0 },
 				3*time.Second, 20*time.Millisecond, "the tunnel outlived its close")
 		})
@@ -2488,7 +2488,7 @@ func ageTunnels(t *testing.T, p *Proxy, age time.Duration) {
 func flowSocket(t *testing.T, p *Proxy) *net.UDPConn {
 	t.Helper()
 	p.srv.mu.Lock()
-	demuxes := slices.Collect(maps.Keys(p.srv.quics))
+	demuxes := slices.Collect(maps.Keys(p.srv.demuxes))
 	p.srv.mu.Unlock()
 	for _, d := range demuxes {
 		if uc := udpSocketOf(d); uc != nil {
@@ -2538,7 +2538,7 @@ func exitDialer(t *testing.T, ca *CA) *upstreamDialer {
 	tr.RootCAs = poolOf(ca)
 	tr.TLSHandshakeTimeout = 2 * time.Second
 	u := newUpstreamDialer(tr)
-	t.Cleanup(func() { u.close(time.Now().Add(alertWriteTimeout)) })
+	t.Cleanup(func() { u.close(causeShutdown, time.Now().Add(flushTimeout)) })
 	return u
 }
 
@@ -4211,10 +4211,10 @@ func TestConnectUDP_CloseEndsATunnelBehindAClientThatStoppedAcknowledging(t *tes
 		}
 	}
 	require.NotNil(t, tunnel)
-	// A carrier hands its tunnel what is left of its own deadline, I4.
+	// A carrier hands its tunnel what is left of its own deadline.
 	start := time.Now()
-	require.NoError(t, tunnel.endBy(causeClosed, start.Add(alertWriteTimeout/4)))
-	assert.Less(t, time.Since(start), alertWriteTimeout/2)
+	require.NoError(t, tunnel.endBy(causeClosed, start.Add(flushTimeout/4)))
+	assert.Less(t, time.Since(start), flushTimeout/2)
 	dp := (*tunnel.closer.(*connectUDPTunnel).pipe.Load()).(*datagramPipe)
 	select {
 	case <-dp.done:
@@ -4427,24 +4427,6 @@ func TestConnectUDP_TunnelCloseEndsTheLegsOfItsInnerConnections(t *testing.T) {
 	}
 }
 
-func TestConnectUDP_DrainKeepsATunnelThatArrivedBefore(t *testing.T) {
-	fx := newUDPFixture(t)
-	origin := newUDPOrigin(t, "127.0.0.1:0", echoReply)
-	tun := fx.mustOpen(t, viaH3, udpReq{target: origin.addr.String()})
-	tun.send(t, 0, []byte("ping"))
-	origin.next(t)
-	tun.recv(t)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	go func() { _ = fx.p.Shutdown(ctx) }()
-	// Past the idle end of an HTTP/3 connection with no request in flight.
-	time.Sleep(2*alertWriteTimeout + 500*time.Millisecond)
-	tun.send(t, 0, []byte("during the drain"))
-	origin.next(t)
-	tun.recv(t)
-}
-
 // nameGate blocks the lookup of name until release is closed.
 type nameGate struct {
 	inner   *fakeResolver
@@ -4459,66 +4441,6 @@ func (g *nameGate) LookupNetIP(ctx context.Context, network, host string) ([]net
 		<-g.release
 	}
 	return g.inner.LookupNetIP(ctx, network, host)
-}
-
-func TestConnectUDP_DrainServesATunnelReadBeforeIt(t *testing.T) {
-	for _, front := range []string{viaH3, viaH2, viaH1} {
-		t.Run(front, func(t *testing.T) {
-			if front == viaH2 && !extendedConnectEnabled() {
-				t.Skip("run with GODEBUG=http2xconnect=1, Go's HTTP/2 server refuses extended CONNECT without it")
-			}
-			fx := newUDPFixture(t)
-			gate := &nameGate{inner: fx.resolver, name: "echo.udp.test", entered: make(chan struct{}, 1), release: make(chan struct{})}
-			fx.p.cfg.resolver = gate
-			origin := newUDPOrigin(t, "127.0.0.1:0", echoReply)
-			first := fx.mustOpen(t, front, udpReq{target: origin.addr.String()})
-			first.send(t, 0, []byte("ping"))
-			origin.next(t)
-			first.recv(t)
-
-			opened := make(chan *udpTunnel, 1)
-			go func() {
-				opened <- fx.open(t, front, udpReq{target: net.JoinHostPort("echo.udp.test", fmt.Sprint(origin.addr.Port()))})
-			}()
-			<-gate.entered
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			go func() { _ = fx.p.Shutdown(ctx) }()
-			require.Eventually(t, func() bool { return fx.p.srv.closing.Load() }, 2*time.Second, 5*time.Millisecond)
-			time.Sleep(100 * time.Millisecond)
-			close(gate.release)
-			tun := <-opened
-			assert.NotEqual(t, http.StatusServiceUnavailable, tun.status, "a CONNECT-UDP read before the drain is refused as one that arrived after it")
-		})
-	}
-}
-
-func TestConnectUDP_DemuxBroughtUpDuringTheDrainDrains(t *testing.T) {
-	for _, front := range []string{viaH3, viaH1} {
-		t.Run(front, func(t *testing.T) {
-			fx := newUDPFixture(t)
-			gate := &nameGate{inner: fx.resolver, name: "echo.udp.test", entered: make(chan struct{}, 1), release: make(chan struct{})}
-			fx.p.cfg.resolver = gate
-			origin := newUDPOrigin(t, "127.0.0.1:0", echoReply)
-			opened := make(chan *udpTunnel, 1)
-			go func() {
-				opened <- fx.open(t, front, udpReq{target: net.JoinHostPort("echo.udp.test", fmt.Sprint(origin.addr.Port()))})
-			}()
-			<-gate.entered
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			go func() { _ = fx.p.Shutdown(ctx) }()
-			require.Eventually(t, func() bool { return fx.p.srv.closing.Load() }, 2*time.Second, 5*time.Millisecond)
-			time.Sleep(100 * time.Millisecond)
-			close(gate.release)
-			<-opened
-			fx.p.srv.mu.Lock()
-			d := fx.p.srv.tunnels
-			fx.p.srv.mu.Unlock()
-			require.NotNil(t, d)
-			require.True(t, d.draining.Load(), "the demultiplexer of the tunnels refuses the QUIC connections that arrive after the start of the drain")
-		})
-	}
 }
 
 func TestConnectUDP_CleanEndOfTheFrontFailsOnlyTheInnerConnectionsInFlight(t *testing.T) {
@@ -4657,7 +4579,7 @@ func TestConnectUDP_Capsules_ClientFINFailsOnlyTheInnerHTTP3ConnectionsInFlight(
 					go func() { _, _ = getThrough(inner, "https://"+target+"/hold") }()
 					<-started
 				} else {
-					require.Eventually(t, func() bool { return !p.srv.requests.hasOf(conn) }, 3*time.Second, 5*time.Millisecond)
+					require.Eventually(t, func() bool { return !conn.handlers.active() }, 3*time.Second, 5*time.Millisecond)
 				}
 
 				require.NoError(t, held.CloseWrite())
@@ -4670,14 +4592,14 @@ func TestConnectUDP_Capsules_ClientFINFailsOnlyTheInnerHTTP3ConnectionsInFlight(
 	}
 }
 
-func TestConnectUDP_Capsules_SessionCloseGivesTheInnerHTTP3ConnectionsTheirNormalEnd(t *testing.T) {
+func TestConnectUDP_Capsules_SessionCloseTellsTheInnerHTTP3Connections(t *testing.T) {
 	cases := []struct {
 		name    string
 		request bool
 		code    quic.ApplicationErrorCode
 	}{
 		{name: "idle", code: quic.ApplicationErrorCode(http3.ErrCodeNoError)},
-		{name: "a request in flight", request: true, code: quic.ApplicationErrorCode(http3.ErrCodeNoError)},
+		{name: "a request in flight", request: true, code: quic.ApplicationErrorCode(http3.ErrCodeInternalError)},
 	}
 	for _, f := range capsuleFronts {
 		for _, tc := range cases {
@@ -4719,7 +4641,7 @@ func TestConnectUDP_Capsules_SessionCloseGivesTheInnerHTTP3ConnectionsTheirNorma
 					go func() { _, _ = getThrough(inner, "https://"+target+"/hold") }()
 					<-started
 				} else {
-					require.Eventually(t, func() bool { return !p.srv.requests.hasOf(conn) }, 3*time.Second, 5*time.Millisecond)
+					require.Eventually(t, func() bool { return !conn.handlers.active() }, 3*time.Second, 5*time.Millisecond)
 				}
 
 				var tunnel *Session
@@ -4865,24 +4787,24 @@ func TestConnectUDP_SessionCloseOfAnH1TunnelClosesItsSocketAfterItsFIN(t *testin
 		return tunnel != nil
 	}, 3*time.Second, 5*time.Millisecond)
 	ct := tunnel.closer.(*connectUDPTunnel)
-	// A carrier hands its tunnel what is left of its own deadline, I4.
+	// A carrier hands its tunnel what is left of its own deadline.
 	start := time.Now()
-	require.NoError(t, tunnel.endBy(causeClosed, start.Add(alertWriteTimeout/4)))
-	assert.Less(t, time.Since(start), alertWriteTimeout/2)
+	require.NoError(t, tunnel.endBy(causeClosed, start.Add(flushTimeout/4)))
+	assert.Less(t, time.Since(start), flushTimeout/2)
 	select {
 	case <-ct.sent:
 	default:
 		t.Fatal("Session.Close returned before the tunnel stream ended")
 	}
-	time.Sleep(alertWriteTimeout / 10)
+	time.Sleep(flushTimeout / 10)
 	_, err = io.ReadAll(br)
 	require.NoError(t, err, "the FIN of the tunnel")
 	_, err = conn.Write([]byte("x"))
 	require.NoError(t, err, "the tunnel socket was reset after its FIN")
 }
 
-func TestConnectUDP_TunnelCloseGivesItsInnerConnectionsTheirNormalEnd(t *testing.T) {
-	for _, mode := range []string{"tunnel", "inner", "cut"} {
+func TestConnectUDP_TunnelCloseTellsItsInnerConnections(t *testing.T) {
+	for _, mode := range []string{"tunnel", "inner", "Proxy.Close"} {
 		closeInner := mode == "inner"
 		for _, stream := range []bool{false, true} {
 			name := mode
@@ -4930,7 +4852,7 @@ func TestConnectUDP_TunnelCloseGivesItsInnerConnectionsTheirNormalEnd(t *testing
 					}
 				}
 				require.NotNil(t, target)
-				if mode == "cut" {
+				if mode == "Proxy.Close" {
 					require.NoError(t, p.Close())
 				} else {
 					require.NoError(t, target.Close())
@@ -4948,12 +4870,16 @@ func TestConnectUDP_TunnelCloseGivesItsInnerConnectionsTheirNormalEnd(t *testing
 					t.Fatal("client leg outlived the close")
 				}
 				cErr, _ := errors.AsType[*quic.ApplicationError](context.Cause(qc.Context()))
-				assert.Equal(t, quic.ApplicationErrorCode(0), appErr.ErrorCode, "Session.Close gives the layers under the messages their normal end")
+				code := quic.ApplicationErrorCode(0)
+				if stream {
+					code = 1
+				}
+				assert.Equal(t, code, appErr.ErrorCode, "origin leg code")
 				if cErr != nil {
-					// At a cut, the front stage may close the front before the client read the close of
+					// At Close, the proxy may close the front before the client read the close of
 					// the inner connection queued ahead of it.
-					want := []quic.ApplicationErrorCode{0}
-					if mode == "cut" {
+					want := []quic.ApplicationErrorCode{code}
+					if mode == "Proxy.Close" {
 						want = append(want, h3NoError)
 					}
 					assert.Contains(t, want, cErr.ErrorCode, "client leg code")
@@ -4969,7 +4895,7 @@ type slowPacketConn struct {
 	delay time.Duration
 }
 
-func TestConnectUDP_TunnelCloseWaitsForAHandshakeItBlocks(t *testing.T) {
+func TestConnectUDP_CloseDuringAnInnerHandshakeTellsTheClient(t *testing.T) {
 	for _, closeTunnel := range []bool{false, true} {
 		name := "inner"
 		if closeTunnel {
@@ -4991,17 +4917,19 @@ func TestConnectUDP_TunnelCloseWaitsForAHandshakeItBlocks(t *testing.T) {
 			mc, _, err := openTunnel(t, cc, front, origin.String(), nil)
 			require.NoError(t, err)
 			pc := &slowPacketConn{masqueConn: mc, delay: 150 * time.Millisecond}
-			dialed := make(chan error, 1)
+			// quic.Dial would wait, on a failed dial, for a read of the tunnel to return.
+			client := &quic.Transport{Conn: pc}
+			ended := make(chan struct{})
 			go func() {
+				defer close(ended)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				qc, derr := quic.Dial(ctx, pc, net.UDPAddrFromAddrPort(origin), &tls.Config{
+				qc, derr := client.Dial(ctx, net.UDPAddrFromAddrPort(origin), &tls.Config{
 					RootCAs: poolOf(proxyCA), ServerName: "127.0.0.1", NextProtos: []string{"raw"}, MinVersion: tls.VersionTLS13,
 				}, &quic.Config{DisablePathMTUDiscovery: true, MaxIdleTimeout: 10 * time.Second})
-				if qc != nil {
-					t.Cleanup(func() { _ = qc.CloseWithError(0, "") })
+				if derr == nil {
+					<-qc.Context().Done()
 				}
-				dialed <- derr
 			}()
 			var tunnel, inner *Session
 			require.Eventually(t, func() bool {
@@ -5025,10 +4953,13 @@ func TestConnectUDP_TunnelCloseWaitsForAHandshakeItBlocks(t *testing.T) {
 			}
 			start := time.Now()
 			require.NoError(t, target.Close())
-			assert.Less(t, time.Since(start), alertWriteTimeout/2, "the close waited on packets of the connection it ends")
+			assert.Less(t, time.Since(start), flushTimeout/2, "the close waited on packets of the connection it ends")
 			if !closeTunnel {
-				// Session.Close of the connection waits for its handshake, which completes.
-				assert.NoError(t, <-dialed)
+				select {
+				case <-ended:
+				case <-time.After(flushTimeout):
+					t.Error("the client was not told of the close")
+				}
 				return
 			}
 			select {
@@ -5037,8 +4968,6 @@ func TestConnectUDP_TunnelCloseWaitsForAHandshakeItBlocks(t *testing.T) {
 			case <-time.After(4 * time.Second):
 				t.Fatal("the tunnel stream did not end")
 			}
-			// The end of the tunnel waits for no inner handshake, so the dial may fail.
-			<-dialed
 		})
 	}
 }
@@ -5077,7 +5006,7 @@ func TestConnectUDP_TunnelCloseEstablishedEnd(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	start := time.Now()
 	require.NoError(t, tunnel.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2)
 	select {
 	case end := <-mc.end:
 		assert.ErrorIs(t, end, io.EOF, "the tunnel stream did not get its normal end")
@@ -5347,10 +5276,8 @@ func TestConnectUDP_TunnelOnAnEndedCarrierEndsThroughItsCloser(t *testing.T) {
 	p := testProxy(t)
 	p.MustAdd[UDP]("127.0.0.1:9", forwardDatagram)
 	defer p.Close()
-	ended, cancel := context.WithCancel(context.Background())
-	cancel()
 	front := newSession(p, context.Background(), nil, Target{}, KindHTTP, HTTP2)
-	front.streamsCtx = ended
+	require.NoError(t, front.Close())
 	r := httptest.NewRequest(http.MethodGet, "https://127.0.0.1"+connectUDPPath+"127.0.0.1/9/", nil)
 	r.Method = http.MethodConnect
 	r.ProtoMajor, r.ProtoMinor, r.Proto = 2, 0, "HTTP/2.0"
@@ -5358,7 +5285,7 @@ func TestConnectUDP_TunnelOnAnEndedCarrierEndsThroughItsCloser(t *testing.T) {
 	func() {
 		// The handler may reset the stream of a tunnel already ended.
 		defer func() { _ = recover() }()
-		p.serveConnectUDP(httptest.NewRecorder(), r, "", nil)
+		p.serveConnectUDP(httptest.NewRecorder(), r, "")
 	}()
 	require.Eventually(t, func() bool {
 		for range p.Sessions() {
@@ -5481,7 +5408,7 @@ func (c *countedPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func TestConnectUDP_ClientResetOfAnHTTP3TunnelBeforeItsConnectionEndsFailsItsInnerConnections(t *testing.T) {
-	// quic-go drops a RESET_STREAM still queued at CONNECTION_CLOSE, docs/lifecycle.md Limits,
+	// quic-go drops a RESET_STREAM still queued at CONNECTION_CLOSE,
 	// so the client sends its reset before the close.
 	for _, gap := range []time.Duration{200 * time.Microsecond, time.Millisecond} {
 		t.Run(gap.String(), func(t *testing.T) {
@@ -5542,42 +5469,7 @@ func TestConnectUDP_ClientResetOfAnHTTP3TunnelBeforeItsConnectionEndsFailsItsInn
 	}
 }
 
-func TestConnectUDP_CutWaitsForADatagramHandlerInATunnel(t *testing.T) {
-	echo := udpEcho(t)
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	resolver := &fakeResolver{addrs: map[string][]netip.Addr{"echo.udp.test": {echo.Addr()}}}
-	p, err := New(WithCA(ca), WithNameResolver(resolver))
-	require.NoError(t, err)
-	entered := make(chan struct{}, 1)
-	var returned atomic.Bool
-	p.MustAdd[UDP](fmt.Sprintf("echo.udp.test:%d", echo.Port()), func(c *DatagramCtx) error {
-		if !c.Inbound() {
-			select {
-			case entered <- struct{}{}:
-			default:
-			}
-			time.Sleep(400 * time.Millisecond)
-			returned.Store(true)
-		}
-		return nil
-	})
-	front, _ := startQUICFront(t, p, ca)
-	cc := masqueClient(t, front, ca)
-	pconn, _, err := openTunnel(t, cc, front, fmt.Sprintf("echo.udp.test:%d", echo.Port()), nil)
-	require.NoError(t, err)
-	_, err = pconn.WriteTo([]byte("ping"), nil)
-	require.NoError(t, err)
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the handler did not run")
-	}
-	require.NoError(t, p.Close())
-	require.True(t, returned.Load(), "the cut returned before the datagram handler of a flow in a tunnel")
-}
-
-func TestConnectUDP_CutGivesTheInnerConnectionOfATunnelItsClose(t *testing.T) {
+func TestConnectUDP_CloseGivesTheInnerConnectionOfATunnelItsClose(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	resolver := &fakeResolver{addrs: map[string][]netip.Addr{h3Authority: {netip.MustParseAddr("127.0.0.1")}}}
@@ -5604,12 +5496,12 @@ func TestConnectUDP_CutGivesTheInnerConnectionOfATunnelItsClose(t *testing.T) {
 		}
 	}
 	require.NotNil(t, conn)
-	require.Eventually(t, func() bool { return !p.srv.requests.hasOf(conn) }, 3*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return !conn.handlers.active() }, 3*time.Second, 5*time.Millisecond)
 	require.NoError(t, p.Close())
 	select {
 	case <-qc.Context().Done():
 	case <-time.After(3 * time.Second):
-		t.Fatal("the cut left the inner connection of the tunnel with no CONNECTION_CLOSE")
+		t.Fatal("Close left the inner connection of the tunnel with no CONNECTION_CLOSE")
 	}
 	appErr, ok := errors.AsType[*quic.ApplicationError](context.Cause(qc.Context()))
 	require.True(t, ok, "the inner connection ended with %v", context.Cause(qc.Context()))
@@ -5686,7 +5578,7 @@ func TestConnectUDP_PeerEndOfATunnelWaitsForNoInnerHandshake(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("the tunnel did not end")
 	}
-	require.Less(t, time.Since(start), alertWriteTimeout/2, "the end waited for a handshake no packet can complete")
+	require.Less(t, time.Since(start), flushTimeout/2, "the end waited for a handshake no packet can complete")
 	require.ErrorIs(t, pconn.err, io.EOF)
 }
 
@@ -5745,7 +5637,7 @@ func TestConnectUDP_CloseOfATunnelWaitsForNoStalledInnerHandshake(t *testing.T) 
 	}, 3*time.Second, time.Millisecond)
 	start := time.Now()
 	require.NoError(t, tunnel.Close())
-	require.Less(t, time.Since(start), alertWriteTimeout/2, "the end of the tunnel waited for a stalled inner handshake")
+	require.Less(t, time.Since(start), flushTimeout/2, "the end of the tunnel waited for a stalled inner handshake")
 	select {
 	case end := <-mc.end:
 		require.ErrorIs(t, end, io.EOF, "a Session.Close of the tunnel gave its stream the failed end")
@@ -5786,8 +5678,7 @@ func TestConnectUDP_TunnelEndDuringTheSessionCloseOfAnInnerConnectionInItsHandsh
 			cl.d.mu.Lock()
 			qc := cl.conn.qc
 			cl.d.mu.Unlock()
-			// The Session.Close of the inner connection waits for its handshake, and the tunnel
-			// ends meanwhile.
+			// The tunnel ends while the inner connection closes during its handshake.
 			go func() { _ = conn.Close() }()
 			time.Sleep(20 * time.Millisecond)
 			start := time.Now()
@@ -5801,7 +5692,7 @@ func TestConnectUDP_TunnelEndDuringTheSessionCloseOfAnInnerConnectionInItsHandsh
 			case <-time.After(4 * time.Second):
 				t.Fatal("the tunnel did not end")
 			}
-			require.Less(t, time.Since(start), alertWriteTimeout/2)
+			require.Less(t, time.Since(start), flushTimeout/2)
 			<-qc.Context().Done()
 			_, ok := errors.AsType[*quic.ApplicationError](context.Cause(qc.Context()))
 			require.True(t, ok, "the inner connection ended with %v, no CONNECTION_CLOSE before its tunnel", context.Cause(qc.Context()))

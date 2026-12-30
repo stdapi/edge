@@ -335,7 +335,7 @@ func (c *WebSocketCtx) waitLocked() {
 }
 
 func (c *WebSocketCtx) expire() {
-	deadline := time.Now().Add(alertWriteTimeout)
+	deadline := time.Now().Add(flushTimeout)
 	c.mu.Lock()
 	client, origin := c.toClient.endLocked(hopClose), c.toOrigin.endLocked(hopClose)
 	c.cancelIfEndedLocked()
@@ -401,21 +401,18 @@ func (h *wsHop) write(f Frame) error {
 		return err
 	}
 	if f.opcode == OpClose {
-		h.closeCrossed(&h.sentClose, time.Now().Add(alertWriteTimeout))
+		h.closeCrossed(&h.sentClose, time.Now().Add(flushTimeout))
 	}
 	return nil
 }
 
-// closeReceived records the Close h received, with its status code.
 func (h *wsHop) closeReceived(code uint16) {
 	h.c.mu.Lock()
 	h.recvCode = code
 	h.c.mu.Unlock()
-	h.closeCrossed(&h.recvClose, time.Now().Add(alertWriteTimeout))
+	h.closeCrossed(&h.recvClose, time.Now().Add(flushTimeout))
 }
 
-// closeCrossed records a Close received from h or sent to h, flag being one of the two, an end
-// of h it settles ending by deadline.
 func (h *wsHop) closeCrossed(flag *bool, deadline time.Time) {
 	h.c.mu.Lock()
 	*flag = true
@@ -425,8 +422,6 @@ func (h *wsHop) closeCrossed(flag *bool, deadline time.Time) {
 	h.finish(end, deadline)
 }
 
-// settleLocked ends h once both Close frames crossed it. RFC 6455 section 7.1.1 has the
-// server close the TCP connection first, so toward the origin edge waits for it, bounded.
 func (h *wsHop) settleLocked() hopEnd {
 	if !h.recvClose {
 		return hopOpen
@@ -444,13 +439,10 @@ func (h *wsHop) settleLocked() hopEnd {
 	return hopOpen
 }
 
-// readEnded handles the error that ended a read of h and returns the one the reader returns.
 func (h *wsHop) readEnded(err error) error {
 	c := h.c
-	deadline := time.Now().Add(alertWriteTimeout)
+	deadline := time.Now().Add(flushTimeout)
 	if fe, ok := errors.AsType[*frameError](err); ok {
-		// Under RFC 6455 section 7.1.7 a Close precedes the end, and the other peer reads 1001
-		// because edge leaves it.
 		c.mu.Lock()
 		toSelf, toPeer := !h.sentClose && !h.ended, !h.peer.sentClose && !h.peer.ended
 		peerCode := h.peer.closeCodeLocked(false)
@@ -482,7 +474,6 @@ func (h *wsHop) readEnded(err error) error {
 			self, peer = h.endLocked(hopClose), h.peer.endLocked(hopClose)
 		}
 	case errors.Is(err, net.ErrClosed):
-		// The closer of the session closed the connection, and ends the other one too.
 		self, peer = h.endLocked(hopOpen), h.peer.endLocked(hopOpen)
 	default:
 		self, peer = h.endLocked(hopClose), h.peer.endLocked(hopAbort)
@@ -494,18 +485,11 @@ func (h *wsHop) readEnded(err error) error {
 	return err
 }
 
-// writeClose writes a Close of edge's own within alertWriteTimeout, so a peer that stopped
-// reading cannot keep the reader of the other hop waiting, and resets the connection past it.
-// None goes out inside a message toward the peer, which would read it as complete.
 func (h *wsHop) writeClose(code uint16) {
-	h.writeCloseBy(code, time.Now().Add(alertWriteTimeout), true)
+	h.writeCloseBy(code, time.Now().Add(flushTimeout), true)
 }
 
-// writeCloseBy writes a Close of edge's own before deadline, and reports whether it went out.
-// When idle is set, no Close goes out while a frame is being written or a message toward the
-// peer is unfinished, since the peer would read it as complete.
 func (h *wsHop) writeCloseBy(code uint16, deadline time.Time, idle bool) bool {
-	// A Close frame still pending at the deadline gives the transport its failed end.
 	_ = h.conn.SetWriteDeadline(deadline)
 	t := time.AfterFunc(time.Until(deadline), func() { abort(h.conn) })
 	err := h.w.writeClose(code, idle)
@@ -514,23 +498,14 @@ func (h *wsHop) writeCloseBy(code uint16, deadline time.Time, idle bool) bool {
 	return err == nil
 }
 
-// end ends h once its handler returned nil or its session closed: a Close frame unless one
-// went toward the peer or a message toward it is unfinished, then the normal end of its
-// transport, both before deadline. The Close has code 1001 when goingAway is set, and the code
-// of the peer's own Close or 1000 otherwise.
-//
-// A handler may still be reading h when its session closes, and its read ends once h ended.
 func (h *wsHop) end(goingAway bool, deadline time.Time) {
 	h.c.mu.Lock()
 	if ended := h.transportEnded; ended != nil {
-		// A reader began the end of the transport, which stays its one end.
 		how := h.transportHow
 		h.c.mu.Unlock()
 		h.awaitEnd(ended, how, deadline)
 		return
 	}
-	// The first cause decides the forms, I1, so a hop a reader ended once the closer began still
-	// gets its Close.
 	send := !h.sentClose
 	code := h.closeCodeLocked(goingAway)
 	h.c.mu.Unlock()
@@ -543,11 +518,13 @@ func (h *wsHop) end(goingAway bool, deadline time.Time) {
 	h.endLocked(hopOpen)
 	h.c.cancelIfEndedLocked()
 	h.c.mu.Unlock()
+	if goingAway {
+		closeBy(h.conn, deadline)
+		return
+	}
 	h.endTransport(deadline)
 }
 
-// closeCodeLocked is the code of a Close frame the proxy writes to the peer of h: the code of
-// that peer's own Close frame when it sent one, else 1001 when goingAway, else 1000.
 func (h *wsHop) closeCodeLocked(goingAway bool) uint16 {
 	switch {
 	case h.recvClose:
@@ -558,10 +535,6 @@ func (h *wsHop) closeCodeLocked(goingAway bool) uint16 {
 	return closeNormal
 }
 
-// end ends both hops, see [wsHop.end].
-func (c *WebSocketCtx) end(goingAway bool) { c.endBy(goingAway, time.Now().Add(alertWriteTimeout)) }
-
-// endBy is end by deadline.
 func (c *WebSocketCtx) endBy(goingAway bool, deadline time.Time) {
 	c.mu.Lock()
 	c.closing = true
@@ -573,7 +546,6 @@ func (c *WebSocketCtx) endBy(goingAway bool, deadline time.Time) {
 	c.stopEnds(deadline)
 }
 
-// abortHops gives both hops their failed end by deadline, with no Close frame.
 func (c *WebSocketCtx) abortHops(deadline time.Time) {
 	c.mu.Lock()
 	c.closing = true
@@ -586,8 +558,6 @@ func (c *WebSocketCtx) abortHops(deadline time.Time) {
 	wg.Wait()
 }
 
-// failBy gives the connection of h its failed end by deadline, unless a reader began the end how
-// of its transport, which ended closes and which stays its one end, awaitEnd.
 func (h *wsHop) failBy(ended chan struct{}, how hopEnd, deadline time.Time) {
 	if ended == nil {
 		abortBy(h.conn, deadline)
@@ -596,8 +566,6 @@ func (h *wsHop) failBy(ended chan struct{}, how hopEnd, deadline time.Time) {
 	h.awaitEnd(ended, how, deadline)
 }
 
-// awaitEnd waits until deadline for the end how of the transport of h that a reader began, which
-// ended closes, then closes the connection, or resets it when that end is a reset, I4.
 func (h *wsHop) awaitEnd(ended chan struct{}, how hopEnd, deadline time.Time) {
 	if !waitUntil(ended, deadline) && how == hopAbort {
 		abort(h.conn)
@@ -606,8 +574,6 @@ func (h *wsHop) awaitEnd(ended chan struct{}, how hopEnd, deadline time.Time) {
 	_ = h.conn.Close()
 }
 
-// stopEnds keeps a reader from beginning the end of a hop, and waits until deadline for the ends
-// readers began.
 func (c *WebSocketCtx) stopEnds(deadline time.Time) {
 	c.mu.Lock()
 	c.closing = true
@@ -629,7 +595,7 @@ func closeCodeOf(payload []byte) uint16 {
 }
 
 func (h *wsHop) writeFailed() {
-	deadline := time.Now().Add(alertWriteTimeout)
+	deadline := time.Now().Add(flushTimeout)
 	h.c.mu.Lock()
 	var self, peer hopEnd
 	if !h.ended {
@@ -645,9 +611,6 @@ func (h *wsHop) writeFailed() {
 	h.peer.finish(peer, deadline)
 }
 
-// endLocked ends h, and reserves for the caller the end how of its transport, which finish then
-// runs, in the critical section where the end is decided. Once the closer began, it ends the
-// transport itself and nothing is reserved.
 func (h *wsHop) endLocked(how hopEnd) hopEnd {
 	if h.ended {
 		return hopOpen
@@ -672,9 +635,6 @@ func (c *WebSocketCtx) cancelIfEndedLocked() {
 	}
 }
 
-// finish runs the end how of the transport of h that endLocked reserved: its failed end at once
-// for hopAbort, and for hopClose its normal end by deadline, off the caller, a reader that returns
-// the frame it read, which endBy waits for.
 func (h *wsHop) finish(how hopEnd, deadline time.Time) {
 	if how == hopOpen {
 		return
@@ -695,9 +655,6 @@ func (h *wsHop) finish(how hopEnd, deadline time.Time) {
 	}
 }
 
-// endTransport gives the connection of h the normal end of its transport by deadline. Its FIN
-// goes out at once, and the read and discard that follows waits for a read of the hop in progress
-// to return, the close at the deadline ending that read.
 func (h *wsHop) endTransport(deadline time.Time) {
 	c, closer, half := beginNormalEnd(h.conn, deadline)
 	if c == nil {

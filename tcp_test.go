@@ -262,10 +262,10 @@ func TestTCP_StartTLS_HandlerReturnEndsAStalledClient(t *testing.T) {
 	tcpSession(t, p)
 
 	<-returned
-	// The legs end within alertWriteTimeout, the normal end of TCP waiting that long at most for
+	// The legs end within flushTimeout, the normal end of TCP waiting that long at most for
 	// the peer's FIN.
 	assert.Eventually(t, func() bool { return len(slices.Collect(p.Sessions())) == 0 },
-		2*alertWriteTimeout, 10*time.Millisecond, "the session outlived its handler")
+		2*flushTimeout, 10*time.Millisecond, "the session outlived its handler")
 }
 
 func TestTCP_StartTLS_HandlerReturnEndsAStalledOrigin(t *testing.T) {
@@ -304,10 +304,10 @@ func TestTCP_StartTLS_HandlerReturnEndsAStalledOrigin(t *testing.T) {
 	tcpSession(t, p)
 
 	<-returned
-	// The legs end within alertWriteTimeout, the normal end of TCP waiting that long at most for
+	// The legs end within flushTimeout, the normal end of TCP waiting that long at most for
 	// the peer's FIN.
 	assert.Eventually(t, func() bool { return len(slices.Collect(p.Sessions())) == 0 },
-		2*alertWriteTimeout, 10*time.Millisecond, "the session outlived its handler")
+		2*flushTimeout, 10*time.Millisecond, "the session outlived its handler")
 }
 
 func TestTransparent_StartTLS_TerminatesAnInBandUpgrade(t *testing.T) {
@@ -999,7 +999,7 @@ func TestTCP_DialAfterSessionCloseFails(t *testing.T) {
 	}
 }
 
-func TestTCP_DialAfterTheCutFails(t *testing.T) {
+func TestTCP_DialAfterTheCloseFails(t *testing.T) {
 	origin, upstream := oneConnOrigin(t)
 	cut, dialed := make(chan struct{}), make(chan error, 1)
 	p := testProxy(t)
@@ -1016,7 +1016,7 @@ func TestTCP_DialAfterTheCutFails(t *testing.T) {
 	assert.ErrorIs(t, <-dialed, net.ErrClosed)
 	select {
 	case <-upstream:
-		t.Error("a dial after the cut reached the origin")
+		t.Error("a dial after Close reached the origin")
 	case <-time.After(200 * time.Millisecond):
 	}
 }
@@ -1074,7 +1074,7 @@ func TestTCP_H2TunnelEndsOnTheOriginHalfClose(t *testing.T) {
 	case rd := <-got:
 		require.NoError(t, rd.err)
 		assert.Equal(t, "hi", string(rd.b))
-	case <-time.After(time.Until(at.Add(alertWriteTimeout / 2))):
+	case <-time.After(time.Until(at.Add(flushTimeout / 2))):
 		t.Fatal("the half-close of the origin did not end the stream")
 	}
 	select {
@@ -1102,7 +1102,7 @@ func TestTCP_H2TunnelNormalEndIsImmediate(t *testing.T) {
 	b, err := io.ReadAll(r)
 	require.NoError(t, err)
 	assert.Equal(t, "bye", string(b))
-	assert.Less(t, time.Since(<-returned), alertWriteTimeout/2)
+	assert.Less(t, time.Since(<-returned), flushTimeout/2)
 }
 
 func TestTCP_StartTLSTerminatesAClientHelloAfterTheSniffTimeout(t *testing.T) {
@@ -1130,7 +1130,7 @@ func TestTCP_StartTLSTerminatesAClientHelloAfterTheSniffTimeout(t *testing.T) {
 }
 
 func TestTCP_CloseCancelsADialToInProgressWhateverItsContext(t *testing.T) {
-	for _, by := range []string{"Session.Close", "cut"} {
+	for _, by := range []string{"Session.Close", "Proxy.Close"} {
 		t.Run(by, func(t *testing.T) {
 			canceled := make(chan bool, 1)
 			tr := DefaultTransport()
@@ -1163,7 +1163,7 @@ func TestTCP_CloseCancelsADialToInProgressWhateverItsContext(t *testing.T) {
 			require.NoError(t, err)
 			sess := <-running
 			time.Sleep(200 * time.Millisecond)
-			if by == "cut" {
+			if by == "Proxy.Close" {
 				require.NoError(t, p.Close())
 			} else {
 				require.NoError(t, sess.Close())
@@ -1234,7 +1234,7 @@ func TestTCP_HandlerErrorResetsOnceTheQueueIsAcknowledged(t *testing.T) {
 	select {
 	case f := <-failedAt:
 		t.Logf("reset %v after the handler returned", f.Sub(r))
-		assert.GreaterOrEqual(t, f.Sub(r), alertWriteTimeout*8/10, "the client leg was reset with bytes still queued")
+		assert.GreaterOrEqual(t, f.Sub(r), flushTimeout*8/10, "the client leg was reset with bytes still queued")
 	case <-time.After(3 * time.Second):
 		t.Fatal("the client leg never ended")
 	}
@@ -1392,7 +1392,7 @@ func TestTCP_NormalEndOfATerminatedConnectionGivesTheFINAtOnce(t *testing.T) {
 			_, _ = io.ReadAll(tc)
 			_, rerr := raw.Read(make([]byte, 1))
 			require.ErrorIs(t, rerr, io.EOF)
-			require.Less(t, time.Since(start), alertWriteTimeout/2, "the FIN waited for the client")
+			require.Less(t, time.Since(start), flushTimeout/2, "the FIN waited for the client")
 		})
 	}
 }

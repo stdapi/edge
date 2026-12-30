@@ -1160,7 +1160,7 @@ func (k *grpcCall) run() {
 			k.finalize()
 		}
 		if st.finalized && st.rtDone && st.rwDone && !st.relaying {
-			// A status set before the cut is what the client reads, except on a relayed
+			// A status set before the end is what the client reads, except on a relayed
 			// response where no status can be written.
 			if st.cut != nil && (k.passthrough || !st.handlerEnded) {
 				k.cutErr = st.cut
@@ -1631,9 +1631,9 @@ func (k *grpcCall) finish(err error) error {
 			_ = c.Close()
 		}
 		if k.h1r.started.Load() {
-			// A body the handler set may ignore its Close. Its reader is left behind after T,
-			// the connection ending with the call.
-			t := time.NewTimer(alertWriteTimeout)
+			// A body the handler set may ignore its Close. Its reader is left behind after
+			// flushTimeout, the connection ending with the call.
+			t := time.NewTimer(flushTimeout)
 			select {
 			case <-k.h1r.done:
 			case <-t.C:

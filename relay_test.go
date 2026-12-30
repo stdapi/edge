@@ -210,10 +210,10 @@ func TestAbortAfterFlush_WaitsForTheSendQueueWithinItsBound(t *testing.T) {
 			abortAfterFlush(b)
 			took := time.Since(start)
 			if reading {
-				assert.Less(t, took, alertWriteTimeout*9/10, "the drained queue was waited on")
+				assert.Less(t, took, flushTimeout*9/10, "The shutdowned queue was waited on")
 			} else {
-				assert.GreaterOrEqual(t, took, alertWriteTimeout*9/10, "the queue was dropped while it held bytes")
-				assert.Less(t, took, alertWriteTimeout*3/2)
+				assert.GreaterOrEqual(t, took, flushTimeout*9/10, "the queue was dropped while it held bytes")
+				assert.Less(t, took, flushTimeout*3/2)
 			}
 		})
 	}
@@ -259,7 +259,7 @@ func TestRelay_WriteFailureFlushesTheOtherLegBeforeItsReset(t *testing.T) {
 	select {
 	case f := <-failedAt:
 		r := <-resetAt
-		assert.GreaterOrEqual(t, f.Sub(r), alertWriteTimeout*8/10, "b was reset with bytes still queued for bPeer")
+		assert.GreaterOrEqual(t, f.Sub(r), flushTimeout*8/10, "b was reset with bytes still queued for bPeer")
 	case <-time.After(3 * time.Second):
 		t.Fatal("b never ended")
 	}

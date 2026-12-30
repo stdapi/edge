@@ -835,7 +835,7 @@ func TestChain_ReplacedHTTP2ConnectionEndsWithTheDialer(t *testing.T) {
 	require.NotSame(t, cc1, cc2, "a connection going away is not reused")
 	require.NoError(t, cc1.Err(), "a connection with a tunnel on it stays until the tunnel ends")
 
-	u.close(time.Now().Add(alertWriteTimeout))
+	u.close(causeShutdown, time.Now().Add(flushTimeout))
 	for i, srv := range []net.Conn{srv1, srv2} {
 		// The GOAWAY the close sends arrives ahead of the end, and a socket closed with the
 		// peer's bytes still unread ends in a reset rather than an EOF.
@@ -860,7 +860,7 @@ func TestChain_SecondHTTP2ConnectionToAProxyEndsWithoutTheDialerLock(t *testing.
 	h2Peer(t, srv2)
 	tr := &Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return cli2, nil }}
 	u := newUpstreamDialer(tr)
-	defer u.close(time.Now().Add(alertWriteTimeout))
+	defer u.close(causeShutdown, time.Now().Add(flushTimeout))
 	proxy, err := url.Parse("https://proxy.test:443")
 	require.NoError(t, err)
 	cc1, _, err := u.shareH2Conn(proxy, cli1)
@@ -949,7 +949,7 @@ func (p *h2Proxies) dialer(t *testing.T) *upstreamDialer {
 	tr.DialContext = p.dial
 	tr.RootCAs = poolOf(p.ca)
 	u := newUpstreamDialer(tr)
-	t.Cleanup(func() { u.close(time.Now().Add(alertWriteTimeout)) })
+	t.Cleanup(func() { u.close(causeShutdown, time.Now().Add(flushTimeout)) })
 	return u
 }
 
@@ -1382,7 +1382,7 @@ func TestChain_TunnelOverHTTP3IsAConnection(t *testing.T) {
 	banner := make([]byte, 6)
 	_, err = io.ReadFull(conn, banner)
 	require.NoError(t, err)
-	assert.Equal(t, "banner", string(banner), "the bytes the cut read received")
+	assert.Equal(t, "banner", string(banner), "the bytes the interrupted read received")
 	require.NoError(t, conn.(closeWriter).CloseWrite())
 	got, err := io.ReadAll(conn)
 	require.NoError(t, err)
@@ -1546,7 +1546,7 @@ func TestChain_WaiterDialsWhenTheHTTP3DialWasCancelled(t *testing.T) {
 		return defaultDialer.DialContext(ctx, network, addr)
 	}
 	u := newUpstreamDialer(tr)
-	t.Cleanup(func() { u.close(time.Now().Add(alertWriteTimeout)) })
+	t.Cleanup(func() { u.close(causeShutdown, time.Now().Add(flushTimeout)) })
 	proxy := &url.URL{Scheme: "https", Host: proxyAddr.String()}
 
 	initCtx, cancel := context.WithCancel(t.Context())
@@ -1660,7 +1660,7 @@ func TestChain_HTTP11ProxyIsDialedOncePerCONNECTOnceKnown(t *testing.T) {
 		return defaultDialer.DialContext(ctx, network, address)
 	}
 	u := newUpstreamDialer(tr)
-	t.Cleanup(func() { u.close(time.Now().Add(alertWriteTimeout)) })
+	t.Cleanup(func() { u.close(causeShutdown, time.Now().Add(flushTimeout)) })
 	proxy := &url.URL{Scheme: "https", Host: addr}
 
 	var wg sync.WaitGroup
@@ -2606,7 +2606,7 @@ func TestChain_CapsuleExitCloseReturnsAtOnce(t *testing.T) {
 	c := &connectUDPConn{pipe: newCapsulePipe(client, bufio.NewReader(client))}
 	start := time.Now()
 	require.NoError(t, c.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout/2, "Close blocked on a proxy that stopped reading")
+	assert.Less(t, time.Since(start), flushTimeout/2, "Close blocked on a proxy that stopped reading")
 }
 
 func TestChain_ExitUnderAQUICLegGetsTheFormOfItsEnd(t *testing.T) {
@@ -2703,7 +2703,7 @@ func chainedQUICExitEnd(t *testing.T, fail bool) {
 }
 
 // stallExit is a connected socket whose writes block once stalled, as a capsule exit does when
-// the next proxy stops reading, until its closeBy or Abort runs.
+// the next proxy stops reading, until its endBy or Abort runs.
 type stallExit struct {
 	*net.UDPConn
 	stall   atomic.Bool
@@ -2719,9 +2719,9 @@ func (s *stallExit) Write(b []byte) (int, error) {
 	return s.UDPConn.Write(b)
 }
 
-func (s *stallExit) unblock()                { s.once.Do(func() { close(s.release) }) }
-func (s *stallExit) closeBy(time.Time) error { s.unblock(); return s.UDPConn.Close() }
-func (s *stallExit) Abort()                  { s.unblock(); _ = s.UDPConn.Close() }
+func (s *stallExit) unblock()                     { s.once.Do(func() { close(s.release) }) }
+func (s *stallExit) endBy(cause, time.Time) error { s.unblock(); return s.UDPConn.Close() }
+func (s *stallExit) Abort()                       { s.unblock(); _ = s.UDPConn.Close() }
 
 func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T) {
 	ca, err := GenerateCA()
@@ -2745,13 +2745,13 @@ func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T)
 	deadline := time.Now().Add(300 * time.Millisecond)
 	done := make(chan struct{})
 	go func() {
-		q.endLegs(false, deadline)
+		q.endLegs(causeReturned, deadline)
 		close(done)
 	}()
 	select {
 	case <-done:
 		require.WithinDuration(t, deadline, time.Now(), 200*time.Millisecond)
-	case <-time.After(3 * alertWriteTimeout):
+	case <-time.After(3 * flushTimeout):
 		t.Fatal("the end of a QUIC leg over a stalled exit ran past the deadline of its closer")
 	}
 	select {
@@ -2771,7 +2771,7 @@ func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T)
 }
 
 func TestChain_PooledH3ConnectionEndedByItsPoolGivesItsExitTheNormalEnd(t *testing.T) {
-	for _, how := range []string{"pool", "cut"} {
+	for _, how := range []string{"pool", "Proxy.Close"} {
 		t.Run(how, func(t *testing.T) {
 			originCA, err := GenerateCA(WithCASubject("edge h3 origin CA"))
 			require.NoError(t, err)
@@ -2858,7 +2858,7 @@ func TestChain_CloseOfAnotherProxyLeavesAChainedQUICLeg(t *testing.T) {
 	select {
 	case <-conn.Context().Done():
 		t.Fatalf("the leg of one dialer ended when another proxy closed: %v", context.Cause(conn.Context()))
-	case <-time.After(3 * alertWriteTimeout):
+	case <-time.After(3 * flushTimeout):
 	}
 }
 
@@ -2882,9 +2882,9 @@ func TestChain_EarlierDeadlineOfASecondCloserBoundsTheLeg(t *testing.T) {
 	v, _ := quicLegs.Load(conn)
 	leg := v.(*quicLeg)
 	start := time.Now()
-	go func() { _ = closeQUIC(conn, 0, start.Add(2*time.Second)) }()
+	go func() { _ = closeQUIC(conn, 0, causeReturned, start.Add(2*time.Second)) }()
 	time.Sleep(20 * time.Millisecond)
-	_ = closeQUIC(conn, 0, start.Add(300*time.Millisecond))
+	_ = closeQUIC(conn, 0, causeReturned, start.Add(300*time.Millisecond))
 	select {
 	case <-leg.done:
 		require.WithinDuration(t, start.Add(300*time.Millisecond), time.Now(), 300*time.Millisecond)

@@ -975,7 +975,7 @@ func flowWithAlternate(t *testing.T) (*Proxy, *quicDemux, net.Conn) {
 
 	p.srv.mu.Lock()
 	var d *quicDemux
-	for d = range p.srv.quics {
+	for d = range p.srv.demuxes {
 	}
 	p.srv.mu.Unlock()
 	require.NotNil(t, d)
@@ -1058,7 +1058,7 @@ func TestKindUDP_StaleSessionCloseLeavesTheNewFlow(t *testing.T) {
 
 	p.srv.mu.Lock()
 	var d *quicDemux
-	for d = range p.srv.quics {
+	for d = range p.srv.demuxes {
 	}
 	p.srv.mu.Unlock()
 	require.NotNil(t, d)
@@ -1213,7 +1213,7 @@ func TestKindUDP_AlternateReaderDoesNotLoopOnATimeout(t *testing.T) {
 		<-blocked
 		// The flow falls idle, and the alternate reader times out at its next read.
 		p.srv.mu.Lock()
-		for dm := range p.srv.quics {
+		for dm := range p.srv.demuxes {
 			dm.mu.Lock()
 			for _, flow := range dm.flows {
 				for _, u := range flow.udp {

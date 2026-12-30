@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +19,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,7 +36,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/hpack"
 )
 
 // startQUICFront serves p as an explicit proxy over HTTP/3 on a loopback UDP port, with a
@@ -276,7 +273,7 @@ func TestValidRequestTarget(t *testing.T) {
 	}
 }
 
-func TestLifecycle_ShutdownStopsAccepting(t *testing.T) {
+func TestShutdown_StopsAccepting(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "ok")
 	}))
@@ -327,7 +324,7 @@ func TestLifecycle_ShutdownStopsAccepting(t *testing.T) {
 	assert.ErrorIs(t, p.Serve(ln2), ErrProxyClosed)
 }
 
-func TestLifecycle_RejectOnExplicitProxy(t *testing.T) {
+func TestServer_RejectOnExplicitProxy(t *testing.T) {
 	ca, _ := GenerateCA()
 	p, err := New(WithCA(ca))
 	require.NoError(t, err)
@@ -350,7 +347,7 @@ func TestLifecycle_RejectOnExplicitProxy(t *testing.T) {
 	})
 }
 
-func TestLifecycle_OriginFormRequestIsRefused(t *testing.T) {
+func TestServer_OriginFormRequestIsRefused(t *testing.T) {
 	ca, _ := GenerateCA()
 	p, err := New(WithCA(ca))
 	require.NoError(t, err)
@@ -374,7 +371,7 @@ func TestLifecycle_OriginFormRequestIsRefused(t *testing.T) {
 	assert.Equal(t, http.StatusText(http.StatusBadRequest)+"\n", string(body), "the client learns the status and nothing else")
 }
 
-func TestLifecycle_AmbiguousLengthIsNormalized(t *testing.T) {
+func TestServer_AmbiguousLengthIsNormalized(t *testing.T) {
 	originSeen := new(recorder)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		originSeen.add(r.Method + " " + r.URL.Path)
@@ -434,7 +431,7 @@ func TestLifecycle_AmbiguousLengthIsNormalized(t *testing.T) {
 		"the framing must not have been resolved differently on the two sides")
 }
 
-func TestLifecycle_NoCASevesWhatNeedsNoCertificate(t *testing.T) {
+func TestServer_NoCASevesWhatNeedsNoCertificate(t *testing.T) {
 	p, err := New()
 	require.NoError(t, err)
 	require.Nil(t, p.cfg.ca)
@@ -450,7 +447,7 @@ func TestLifecycle_NoCASevesWhatNeedsNoCertificate(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoCertificateAuthority)
 }
 
-func TestLifecycle_ShutdownClosesTheTransparentListener(t *testing.T) {
+func TestShutdown_ClosesTheTransparentListener(t *testing.T) {
 	p := testProxy(t)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -491,7 +488,7 @@ func blockingHandler(started chan<- struct{}, release <-chan struct{}) HTTP {
 		default:
 		}
 		<-release
-		return Text(http.StatusOK, "drained over "+c.Protocol().String()), nil
+		return Text(http.StatusOK, "served over "+c.Protocol().String()), nil
 	}
 }
 
@@ -501,7 +498,7 @@ type drainResult struct {
 }
 
 // assertShutdownDrains runs get in the background, waits until its request is blocked inside
-// the handler, begins a graceful Shutdown, checks that it neither returns early nor cuts the
+// the handler, begins a graceful Shutdown, checks that it neither returns early nor interrupts the
 // request, then releases the handler and returns the body the client got.
 func assertShutdownDrains(t *testing.T, p *Proxy, started <-chan struct{}, release chan<- struct{}, get func() (string, error)) string {
 	t.Helper()
@@ -538,13 +535,13 @@ func assertShutdownDrains(t *testing.T, p *Proxy, started <-chan struct{}, relea
 	case <-time.After(5 * time.Second):
 		t.Fatal("the in-flight request never completed")
 	}
-	require.NoError(t, r.err, "a graceful shutdown must not cut a request in flight")
+	require.NoError(t, r.err, "a graceful shutdown must not interrupt a request in flight")
 
 	select {
 	case err := <-shutdownErr:
-		require.NoError(t, err, "a drain finished before the deadline reports no error")
+		require.NoError(t, err, "a shutdown finished before the deadline reports no error")
 	case <-time.After(5 * time.Second):
-		t.Fatal("Shutdown did not return after the drain")
+		t.Fatal("Shutdown did not return after the shutdown")
 	}
 	return r.body
 }
@@ -559,7 +556,7 @@ func getBody(client *http.Client, url string) (string, error) {
 	return string(b), err
 }
 
-func TestLifecycle_ShutdownDrainsInterceptedHTTP1(t *testing.T) {
+func TestShutdown_WaitsForInterceptedHTTP1(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -575,10 +572,10 @@ func TestLifecycle_ShutdownDrainsInterceptedHTTP1(t *testing.T) {
 	body := assertShutdownDrains(t, p, started, release, func() (string, error) {
 		return getBody(client, "https://example.test/")
 	})
-	assert.Equal(t, "drained over HTTP/1.1", body)
+	assert.Equal(t, "served over HTTP/1.1", body)
 }
 
-func TestLifecycle_ShutdownDrainsInterceptedHTTP2(t *testing.T) {
+func TestShutdown_WaitsForInterceptedHTTP2(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -594,10 +591,10 @@ func TestLifecycle_ShutdownDrainsInterceptedHTTP2(t *testing.T) {
 	body := assertShutdownDrains(t, p, started, release, func() (string, error) {
 		return getBody(client, "https://example.test/")
 	})
-	assert.Equal(t, "drained over HTTP/2.0", body)
+	assert.Equal(t, "served over HTTP/2.0", body)
 }
 
-func TestLifecycle_ShutdownSendsGoAwayOnAnInterceptedHTTP2Connection(t *testing.T) {
+func TestShutdown_SendsGoAwayOnAnInterceptedHTTP2Connection(t *testing.T) {
 	p, ca := newTLSProxy(t)
 	conn := connectRaw(t, startProxy(t, p), tlsName+":443")
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
@@ -622,7 +619,7 @@ func TestLifecycle_ShutdownSendsGoAwayOnAnInterceptedHTTP2Connection(t *testing.
 	}
 }
 
-func TestLifecycle_ShutdownDrainsInterceptedHTTP3(t *testing.T) {
+func TestShutdown_WaitsForInterceptedHTTP3(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -642,7 +639,7 @@ func TestLifecycle_ShutdownDrainsInterceptedHTTP3(t *testing.T) {
 	require.NoError(t, err)
 
 	// dialQUICTo carries a deliberately short idle timeout; a request parked in the handler
-	// needs one that outlives the drain.
+	// needs one that outlives the shutdown.
 	tr := &http3.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: poolOf(ca), MinVersion: tls.VersionTLS13},
 		QUICConfig:      &quic.Config{MaxIdleTimeout: 10 * time.Second},
@@ -675,7 +672,7 @@ func TestLifecycle_ShutdownDrainsInterceptedHTTP3(t *testing.T) {
 		b, err := io.ReadAll(resp.Body)
 		return string(b), err
 	})
-	assert.Equal(t, "drained over HTTP/3.0", body)
+	assert.Equal(t, "served over HTTP/3.0", body)
 
 	select {
 	case err := <-served:
@@ -685,7 +682,7 @@ func TestLifecycle_ShutdownDrainsInterceptedHTTP3(t *testing.T) {
 	}
 }
 
-func TestLifecycle_ShutdownStopsQUIC(t *testing.T) {
+func TestShutdown_StopsQUIC(t *testing.T) {
 	p := testProxy(t)
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -696,7 +693,7 @@ func TestLifecycle_ShutdownStopsQUIC(t *testing.T) {
 	require.Eventually(t, func() bool {
 		p.srv.mu.Lock()
 		defer p.srv.mu.Unlock()
-		return len(p.srv.quics) == 1
+		return len(p.srv.demuxes) == 1
 	}, 3*time.Second, 10*time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -719,7 +716,7 @@ func TestLifecycle_ShutdownStopsQUIC(t *testing.T) {
 	assert.ErrorIs(t, err, net.ErrClosed, "a refused ServeTransparentUDP closes pc")
 }
 
-func TestLifecycle_ShutdownDeadlineBoundsAStuckHandler(t *testing.T) {
+func TestShutdown_DeadlineBoundsAStuckHandler(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -754,14 +751,14 @@ func TestLifecycle_ShutdownDeadlineBoundsAStuckHandler(t *testing.T) {
 
 	select {
 	case cerr := <-got:
-		assert.Error(t, cerr, "the request must have been cut at the deadline")
+		assert.Error(t, cerr, "the request must have ended at the deadline")
 	case <-time.After(5 * time.Second):
-		t.Fatal("the client request never returned after the cut")
+		t.Fatal("the client request never returned after Close")
 	}
 	close(release)
 }
 
-func TestLifecycle_ShutdownDeadlineBoundsAStuckHTTP3Handler(t *testing.T) {
+func TestShutdown_DeadlineBoundsAStuckHTTP3Handler(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -846,7 +843,7 @@ func TestLifecycle_ShutdownDeadlineBoundsAStuckHTTP3Handler(t *testing.T) {
 	}
 }
 
-func TestLifecycle_ShutdownDrainsTheHTTP3Front(t *testing.T) {
+func TestShutdown_WaitsForTheHTTP3Front(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -910,7 +907,7 @@ func TestLifecycle_ShutdownDrainsTheHTTP3Front(t *testing.T) {
 		NextProtos: []string{http3.NextProtoH3},
 		MinVersion: tls.VersionTLS13,
 	}, &quic.Config{HandshakeIdleTimeout: 500 * time.Millisecond})
-	require.Error(t, err, "a handshake during the drain is not accepted")
+	require.Error(t, err, "a handshake during the shutdown is not accepted")
 	select {
 	case <-served:
 		t.Fatal("ServeQUIC returned before Shutdown did")
@@ -924,13 +921,13 @@ func TestLifecycle_ShutdownDrainsTheHTTP3Front(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the in-flight request never completed")
 	}
-	require.NoError(t, r.err, "a graceful shutdown must not cut a request in flight")
-	assert.Equal(t, "drained over HTTP/3.0", r.body)
+	require.NoError(t, r.err, "a graceful shutdown must not interrupt a request in flight")
+	assert.Equal(t, "served over HTTP/3.0", r.body)
 	select {
 	case err := <-shutdownErr:
-		require.NoError(t, err, "a drain finished before the deadline reports no error")
+		require.NoError(t, err, "a shutdown finished before the deadline reports no error")
 	case <-time.After(5 * time.Second):
-		t.Fatal("Shutdown did not return after the drain")
+		t.Fatal("Shutdown did not return after the shutdown")
 	}
 	select {
 	case err := <-served:
@@ -944,14 +941,13 @@ func TestLifecycle_ShutdownDrainsTheHTTP3Front(t *testing.T) {
 // propagate is called.
 type lateCtx struct {
 	context.Context
-	done       chan struct{}
-	registered chan struct{}
-	funcs      []func()
-	mu         sync.Mutex
+	done  chan struct{}
+	funcs []func()
+	mu    sync.Mutex
 }
 
 func newLateCtx() *lateCtx {
-	return &lateCtx{Context: context.Background(), done: make(chan struct{}), registered: make(chan struct{}, 1)}
+	return &lateCtx{Context: context.Background(), done: make(chan struct{})}
 }
 
 func (c *lateCtx) Done() <-chan struct{} { return c.done }
@@ -969,10 +965,6 @@ func (c *lateCtx) AfterFunc(f func()) func() bool {
 	c.mu.Lock()
 	c.funcs = append(c.funcs, f)
 	c.mu.Unlock()
-	select {
-	case c.registered <- struct{}{}:
-	default:
-	}
 	return func() bool { return true }
 }
 
@@ -985,17 +977,13 @@ func (c *lateCtx) propagate() {
 	}
 }
 
-func TestLifecycle_ShutdownDeadlineCutsWhenTheCancellationLags(t *testing.T) {
+func TestShutdown_DeadlineClosesWhenTheCancellationLags(t *testing.T) {
 	p, _, resp := openH2Connect(t, sinkOrigin(t))
 
 	ctx := newLateCtx()
 	shutdown := make(chan error, 1)
 	go func() { shutdown <- p.Shutdown(ctx) }()
-	select {
-	case <-ctx.registered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Shutdown never watched its context")
-	}
+	require.Eventually(t, p.srv.stopping.Load, 5*time.Second, time.Millisecond)
 	close(ctx.done)
 	select {
 	case err := <-shutdown:
@@ -1007,7 +995,7 @@ func TestLifecycle_ShutdownDeadlineCutsWhenTheCancellationLags(t *testing.T) {
 	assertStreamReset(t, resp)
 }
 
-func TestLifecycle_ShutdownDeadlineCutsTheHTTP3Front(t *testing.T) {
+func TestShutdown_DeadlineClosesTheHTTP3Front(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -1060,7 +1048,7 @@ func TestLifecycle_ShutdownDeadlineCutsTheHTTP3Front(t *testing.T) {
 		require.True(t, errors.As(cause, &appErr), "the close reached the client as %v", cause)
 		assert.True(t, appErr.Remote, "the close comes from the proxy: %v", cause)
 	case <-time.After(5 * time.Second):
-		t.Fatal("the client never learned of the cut")
+		t.Fatal("the client never learned of the close")
 	}
 	select {
 	case err := <-served:
@@ -1153,11 +1141,11 @@ func http3Request(t *testing.T, transparent bool, handler HTTP, started <-chan s
 	return p, served, conn
 }
 
-// assertCutDoesNotWait runs cut, a Close or a Shutdown already past its deadline, against a
+// assertCloseDoesNotWait runs cut, a Close or a Shutdown already past its deadline, against a
 // parked HTTP/3 handler and checks that it returns at once, that the client is sent a
 // CONNECTION_CLOSE, and that the socket is released before the handler ends. It returns
 // what cut did.
-func assertCutDoesNotWait(t *testing.T, served <-chan error, conn *quic.Conn, cut func() error) error {
+func assertCloseDoesNotWait(t *testing.T, served <-chan error, conn *quic.Conn, cut func() error) error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- cut() }()
@@ -1165,7 +1153,7 @@ func assertCutDoesNotWait(t *testing.T, served <-chan error, conn *quic.Conn, cu
 	select {
 	case err = <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("the cut must not wait for the handler")
+		t.Fatal("Close must not wait for the handler")
 	}
 	select {
 	case <-conn.Context().Done():
@@ -1174,7 +1162,7 @@ func assertCutDoesNotWait(t *testing.T, served <-chan error, conn *quic.Conn, cu
 		require.True(t, errors.As(cause, &appErr), "the close reached the client as %v", cause)
 		assert.True(t, appErr.Remote, "the close comes from the proxy: %v", cause)
 	case <-time.After(5 * time.Second):
-		t.Fatal("the client never learned of the cut")
+		t.Fatal("the client never learned of the close")
 	}
 	select {
 	case err := <-served:
@@ -1185,9 +1173,9 @@ func assertCutDoesNotWait(t *testing.T, served <-chan error, conn *quic.Conn, cu
 	return err
 }
 
-func TestLifecycle_CloseDoesNotWaitForAStuckHTTP3Handler(t *testing.T) {
+func TestClose_DoesNotWaitForAStuckHTTP3Handler(t *testing.T) {
 	p, served, conn := stuckHTTP3Front(t, false)
-	require.NoError(t, assertCutDoesNotWait(t, served, conn, p.Close))
+	require.NoError(t, assertCloseDoesNotWait(t, served, conn, p.Close))
 
 	done := make(chan error, 1)
 	go func() { done <- p.Shutdown(context.Background()) }()
@@ -1199,28 +1187,28 @@ func TestLifecycle_CloseDoesNotWaitForAStuckHTTP3Handler(t *testing.T) {
 	}
 }
 
-func TestLifecycle_CloseDoesNotWaitForAStuckTransparentHTTP3Handler(t *testing.T) {
+func TestClose_DoesNotWaitForAStuckTransparentHTTP3Handler(t *testing.T) {
 	p, served, conn := stuckHTTP3Front(t, true)
-	require.NoError(t, assertCutDoesNotWait(t, served, conn, p.Close))
+	require.NoError(t, assertCloseDoesNotWait(t, served, conn, p.Close))
 }
 
-func TestLifecycle_ShutdownExpiredContextCutsTheHTTP3Front(t *testing.T) {
+func TestShutdown_ExpiredContextClosesTheHTTP3Front(t *testing.T) {
 	p, served, conn := stuckHTTP3Front(t, false)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := assertCutDoesNotWait(t, served, conn, func() error { return p.Shutdown(ctx) })
+	err := assertCloseDoesNotWait(t, served, conn, func() error { return p.Shutdown(ctx) })
 	assert.True(t, errors.Is(err, context.Canceled), "%v", err)
 }
 
-func TestLifecycle_ShutdownExpiredContextCutsTheTransparentHTTP3(t *testing.T) {
+func TestShutdown_ExpiredContextClosesTheTransparentHTTP3(t *testing.T) {
 	p, served, conn := stuckHTTP3Front(t, true)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := assertCutDoesNotWait(t, served, conn, func() error { return p.Shutdown(ctx) })
+	err := assertCloseDoesNotWait(t, served, conn, func() error { return p.Shutdown(ctx) })
 	assert.True(t, errors.Is(err, context.Canceled), "%v", err)
 }
 
-func TestLifecycle_CloseDoesNotWaitForAStuckDatagramHandler(t *testing.T) {
+func TestClose_DoesNotWaitForAStuckDatagramHandler(t *testing.T) {
 	origin := udpEchoOrigin(t)
 	ca, err := GenerateCA()
 	require.NoError(t, err)
@@ -1276,7 +1264,7 @@ func TestLifecycle_CloseDoesNotWaitForAStuckDatagramHandler(t *testing.T) {
 	}
 }
 
-func TestLifecycle_ShutdownCutsTunnelsAtTheDeadline(t *testing.T) {
+func TestShutdown_ClosesTunnelsAtTheDeadline(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer origin.Close()
 	originURL, _ := url.Parse(origin.URL)
@@ -1307,10 +1295,10 @@ func TestLifecycle_ShutdownCutsTunnelsAtTheDeadline(t *testing.T) {
 
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	_, err = conn.Read(make([]byte, 1))
-	assert.Error(t, err, "the tunnel must be cut")
+	assert.Error(t, err, "the tunnel must end")
 }
 
-func TestLifecycle_CloseDropsTheQueuedDatagrams(t *testing.T) {
+func TestClose_DropsTheQueuedDatagrams(t *testing.T) {
 	origin, _ := udpSinkOrigin(t)
 	slow, _ := udpClient(t)
 	p, err := New()
@@ -1364,7 +1352,7 @@ func TestLifecycle_CloseDropsTheQueuedDatagrams(t *testing.T) {
 	assert.Equal(t, 1, calls, "nothing queued is served after Close")
 }
 
-func TestLifecycle_CloseCancelsTheResolutionInFlight(t *testing.T) {
+func TestClose_CancelsTheResolutionInFlight(t *testing.T) {
 	origin := udpEchoOrigin(t)
 	p, ca, wrapper, proxyAddr, r, _ := verifiedQUICProxy(t, origin, "example.test")
 
@@ -1393,7 +1381,7 @@ func TestLifecycle_CloseCancelsTheResolutionInFlight(t *testing.T) {
 	}
 }
 
-func TestLifecycle_CloseEndsATunnelWaitingForSettings(t *testing.T) {
+func TestClose_EndsATunnelWaitingForSettings(t *testing.T) {
 	p, ca, front, origin := masqueProxy(t)
 	qc := dialQUICFront(t, front, ca)
 
@@ -1435,7 +1423,7 @@ func TestLifecycle_CloseEndsATunnelWaitingForSettings(t *testing.T) {
 	waitForSessions(t, p, 0)
 }
 
-func TestLifecycle_CloseEndsASOCKS5Connection(t *testing.T) {
+func TestClose_EndsASOCKS5Connection(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "ok")
 	}))
@@ -1467,6 +1455,7 @@ func TestLifecycle_CloseEndsASOCKS5Connection(t *testing.T) {
 	_ = resp.Body.Close()
 
 	sess := waitForSessions(t, p, 1)[0]
+	waitForReturnedHandler(t, sess)
 	assert.Equal(t, "allowed.test", sess.Target().Host)
 	require.NoError(t, sess.Close())
 	_, err = br.ReadByte()
@@ -1758,7 +1747,7 @@ func TestServe_H2CClientWithoutConnect(t *testing.T) {
 	assert.Equal(t, HTTP2, seenSessProto)
 }
 
-func TestLifecycle_ShutdownDrainsAnIdleConnectionInsideAnHTTP2Connect(t *testing.T) {
+func TestShutdown_ClosesAnIdleConnectionInsideAnHTTP2Connect(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	}))
@@ -1781,7 +1770,7 @@ func TestLifecycle_ShutdownDrainsAnIdleConnectionInsideAnHTTP2Connect(t *testing
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	assert.NoError(t, p.Shutdown(ctx), "the idle connection inside the tunnel was not drained")
+	assert.NoError(t, p.Shutdown(ctx), "the idle connection inside the tunnel was not closed")
 }
 
 // pipeListener accepts the ends of [net.Pipe] sent on ch. A pipe has no buffer, so a peer that
@@ -1812,7 +1801,7 @@ func (l *pipeListener) Close() error {
 
 func (l *pipeListener) Addr() net.Addr { return emptyAddr{} }
 
-func TestLifecycle_CloseCutsTheTLSFrontConnectionsTogether(t *testing.T) {
+func TestClose_EndsTheTLSFrontConnectionsTogether(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -1840,10 +1829,10 @@ func TestLifecycle_CloseCutsTheTLSFrontConnectionsTogether(t *testing.T) {
 
 	start := time.Now()
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout*3/2, "the front connections were closed one after the other")
+	assert.Less(t, time.Since(start), flushTimeout*3/2, "the front connections were closed one after the other")
 }
 
-func TestLifecycle_ShutdownDeadlineCutsAPlainFrontRequest(t *testing.T) {
+func TestShutdown_DeadlineClosesAPlainFrontRequest(t *testing.T) {
 	for _, tc := range []struct {
 		client func(addr string) *http.Client
 		name   string
@@ -1877,15 +1866,15 @@ func TestLifecycle_ShutdownDeadlineCutsAPlainFrontRequest(t *testing.T) {
 			assert.ErrorIs(t, p.Shutdown(ctx), context.DeadlineExceeded)
 			select {
 			case gerr := <-got:
-				assert.Error(t, gerr, "the request must have been cut at the deadline")
+				assert.Error(t, gerr, "the request must have ended at the deadline")
 			case <-time.After(200 * time.Millisecond):
-				t.Fatal("the request outlived the Shutdown that cut it")
+				t.Fatal("the request outlived the Shutdown that ended it")
 			}
 		})
 	}
 }
 
-func TestLifecycle_CloseEndsAnIdleTunnelAtOnce(t *testing.T) {
+func TestClose_EndsAnIdleTunnelAtOnce(t *testing.T) {
 	p, ca := newTLSProxy(t)
 	conn := connectRaw(t, startProxy(t, p), tlsName+":443")
 	tc := tls.Client(conn, &tls.Config{ServerName: tlsName, RootCAs: ca.CertPool()})
@@ -1903,10 +1892,10 @@ func TestLifecycle_CloseEndsAnIdleTunnelAtOnce(t *testing.T) {
 
 	start := time.Now()
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2)
 }
 
-func TestLifecycle_CloseSendsCloseNotifyOnATerminatedHTTPConnection(t *testing.T) {
+func TestClose_SendsCloseNotifyOnATerminatedHTTPConnection(t *testing.T) {
 	p, ca := newTLSProxy(t)
 	rec := &recordingConn{Conn: connectRaw(t, startProxy(t, p), tlsName+":443")}
 	tc := tls.Client(rec, &tls.Config{ServerName: tlsName, RootCAs: ca.CertPool(), MaxVersion: tls.VersionTLS12, MinVersion: tls.VersionTLS12})
@@ -1916,14 +1905,14 @@ func TestLifecycle_CloseSendsCloseNotifyOnATerminatedHTTPConnection(t *testing.T
 	resp, err := http.ReadResponse(br, nil)
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
-	waitForSessions(t, p, 1)
+	waitForReturnedHandler(t, waitForSessions(t, p, 1)[0])
 
 	require.NoError(t, p.Close())
 	_, _ = io.ReadAll(br)
-	assert.Equal(t, byte(tlsAlert), rec.lastRecord(), "the cut ended the connection without a close_notify")
+	assert.Equal(t, byte(tlsAlert), rec.lastRecord(), "Close ended the connection without a close_notify")
 }
 
-func TestLifecycle_FrontConnectionLeavesTheRegistry(t *testing.T) {
+func TestServer_FrontConnectionLeavesTheRegistry(t *testing.T) {
 	p, ca := newTLSProxy(t)
 	p.MustAdd[TCP](tlsDB, func(c *TCPCtx) error {
 		_, err := io.Copy(io.Discard, c.Client())
@@ -1933,7 +1922,7 @@ func TestLifecycle_FrontConnectionLeavesTheRegistry(t *testing.T) {
 	fronts := func() int {
 		p.srv.mu.Lock()
 		defer p.srv.mu.Unlock()
-		return len(p.srv.fronts)
+		return len(p.srv.sessions) + len(p.srv.conns)
 	}
 
 	plain, err := net.Dial("tcp", addr)
@@ -1950,7 +1939,7 @@ func TestLifecycle_FrontConnectionLeavesTheRegistry(t *testing.T) {
 	tunnel := connectRaw(t, addr, tlsDB+":443")
 	inner := tls.Client(tunnel, &tls.Config{ServerName: tlsDB, RootCAs: ca.CertPool()})
 	require.NoError(t, inner.Handshake())
-	assert.Eventually(t, func() bool { return fronts() == 0 }, 3*time.Second, 10*time.Millisecond, "a hijacked connection stayed registered")
+	assert.Eventually(t, func() bool { return fronts() == 1 }, 3*time.Second, 10*time.Millisecond, "a hijacked connection stayed registered beside the session that took it")
 }
 
 // silentOrigin answers no request and counts the requests its clients cancel. reached is
@@ -1969,7 +1958,7 @@ func silentOrigin(t *testing.T) (*httptest.Server, <-chan struct{}, *atomic.Int6
 	return origin, reached, &canceled
 }
 
-func TestLifecycle_CloseCutsAForwardedRequest(t *testing.T) {
+func TestClose_EndsAForwardedRequest(t *testing.T) {
 	front := func(t *testing.T) (*Proxy, string, <-chan struct{}, *atomic.Int64) {
 		origin, reached, canceled := silentOrigin(t)
 		originURL, err := url.Parse(origin.URL)
@@ -2073,80 +2062,19 @@ func TestLifecycle_CloseCutsAForwardedRequest(t *testing.T) {
 
 			start := time.Now()
 			require.NoError(t, p.Close())
-			assert.Less(t, time.Since(start), alertWriteTimeout/2)
+			assert.Less(t, time.Since(start), flushTimeout/2)
 			select {
 			case err := <-got:
-				assert.Error(t, err, "a status reached the client of a cut request")
+				assert.Error(t, err, "a status reached the client of a request Close ended")
 			case <-time.After(2 * time.Second):
-				t.Fatal("the client never saw the cut")
+				t.Fatal("the client never saw the close")
 			}
-			assert.Eventually(t, func() bool { return canceled.Load() == 1 }, 2*time.Second, 10*time.Millisecond, "the origin never saw the cut")
+			assert.Eventually(t, func() bool { return canceled.Load() == 1 }, 2*time.Second, 10*time.Millisecond, "the origin never saw the close")
 		})
 	}
 }
 
-func TestLifecycle_CloseReturnsOnceTheHandlersItCutReturned(t *testing.T) {
-	t.Run("request", func(t *testing.T) {
-		p := testProxy(t)
-		var returned atomic.Bool
-		started := make(chan struct{})
-		p.MustAdd("allowed.test/", func(c *HTTPCtx) (*http.Response, error) {
-			close(started)
-			<-c.Request().Context().Done()
-			time.Sleep(100 * time.Millisecond)
-			returned.Store(true)
-			return nil, c.Request().Context().Err()
-		})
-		addr := startProxy(t, p)
-		go func() { _, _ = getBody(proxyClient(addr, nil), "http://allowed.test/") }()
-		<-started
-
-		require.NoError(t, p.Close())
-		assert.True(t, returned.Load())
-	})
-	for _, transparent := range []bool{false, true} {
-		name := "HTTP/3 front request"
-		if transparent {
-			name = "terminated HTTP/3 request"
-		}
-		t.Run(name, func(t *testing.T) {
-			var returned atomic.Bool
-			started := make(chan struct{})
-			p, _, _ := http3Request(t, transparent, func(c *HTTPCtx) (*http.Response, error) {
-				close(started)
-				<-c.Request().Context().Done()
-				time.Sleep(100 * time.Millisecond)
-				returned.Store(true)
-				return nil, c.Request().Context().Err()
-			}, started)
-
-			require.NoError(t, p.Close())
-			assert.True(t, returned.Load())
-		})
-	}
-	t.Run("session", func(t *testing.T) {
-		p, ca := newTLSProxy(t)
-		var returned atomic.Bool
-		started := make(chan struct{})
-		p.MustAdd[TCP](tlsDB, func(c *TCPCtx) error {
-			close(started)
-			<-c.Context().Done()
-			time.Sleep(100 * time.Millisecond)
-			returned.Store(true)
-			return nil
-		})
-		tc := tls.Client(connectRaw(t, startProxy(t, p), tlsDB+":443"), &tls.Config{ServerName: tlsDB, RootCAs: ca.CertPool()})
-		require.NoError(t, tc.Handshake())
-		_, err := tc.Write([]byte{0})
-		require.NoError(t, err)
-		<-started
-
-		require.NoError(t, p.Close())
-		assert.True(t, returned.Load())
-	})
-}
-
-func TestLifecycle_ALaterCutReturnsOnceTheFirstHasEnded(t *testing.T) {
+func TestClose_ReturnsAtOnceOnAClosedProxy(t *testing.T) {
 	p := testProxy(t)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -2156,25 +2084,16 @@ func TestLifecycle_ALaterCutReturnsOnceTheFirstHasEnded(t *testing.T) {
 	go func() { _, _ = getBody(proxyClient(addr, nil), "http://allowed.test/") }()
 	<-started
 
-	shutdownEnd := make(chan time.Time, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-		shutdownEnd <- time.Now()
-	}()
-	time.Sleep(300 * time.Millisecond)
-	require.NoError(t, p.Close())
-	closeEnd := time.Now()
-	ended := <-shutdownEnd
-	assert.Less(t, closeEnd.Sub(ended), 100*time.Millisecond, "the concurrent Close waited bounds of its own")
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, p.Shutdown(ctx), context.DeadlineExceeded)
 
 	start := time.Now()
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), 100*time.Millisecond, "a Close after the cut waited again")
+	assert.Less(t, time.Since(start), 100*time.Millisecond, "a Close after the first waited again")
 }
 
-func TestLifecycle_CloseDoesNotWaitForASessionClosedBeforeIt(t *testing.T) {
+func TestClose_DoesNotWaitForASessionClosedBeforeIt(t *testing.T) {
 	p, ca := newTLSProxy(t)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -2190,12 +2109,12 @@ func TestLifecycle_CloseDoesNotWaitForASessionClosedBeforeIt(t *testing.T) {
 
 	start := time.Now()
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), alertWriteTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2)
 }
 
-func TestLifecycle_CutAbortsAResponseReturnedAfterIt(t *testing.T) {
+func TestClose_AbortsAResponseReturnedAfterIt(t *testing.T) {
 	for _, tc := range []struct {
-		cut  func(p *Proxy)
+		stop func(p *Proxy)
 		name string
 	}{
 		{func(p *Proxy) { _ = p.Close() }, "Close"},
@@ -2221,41 +2140,18 @@ func TestLifecycle_CutAbortsAResponseReturnedAfterIt(t *testing.T) {
 				got <- err
 			}()
 			<-started
-			go tc.cut(p)
+			go tc.stop(p)
 			select {
 			case err := <-got:
-				assert.Error(t, err, "a response returned after the cut reached the client")
+				assert.Error(t, err, "a response returned after Close reached the client")
 			case <-time.After(5 * time.Second):
-				t.Fatal("the client never saw the cut")
+				t.Fatal("the client never saw the close")
 			}
 		})
 	}
 }
 
-func TestLifecycle_ShutdownReturnsOnceItsCutHasEnded(t *testing.T) {
-	p, ca := newTLSProxy(t)
-	var returned atomic.Bool
-	started := make(chan struct{})
-	p.MustAdd[TCP](tlsDB, func(c *TCPCtx) error {
-		close(started)
-		<-c.Context().Done()
-		time.Sleep(500 * time.Millisecond)
-		returned.Store(true)
-		return nil
-	})
-	tc := tls.Client(connectRaw(t, startProxy(t, p), tlsDB+":443"), &tls.Config{ServerName: tlsDB, RootCAs: ca.CertPool()})
-	require.NoError(t, tc.Handshake())
-	_, err := tc.Write([]byte{0})
-	require.NoError(t, err)
-	<-started
-
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	assert.ErrorIs(t, p.Shutdown(ctx), context.DeadlineExceeded)
-	assert.True(t, returned.Load())
-}
-
-func TestLifecycle_CloseRefusesConnectionsFromItsStart(t *testing.T) {
+func TestClose_RefusesConnectionsFromItsStart(t *testing.T) {
 	p := testProxy(t)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -2265,23 +2161,12 @@ func TestLifecycle_CloseRefusesConnectionsFromItsStart(t *testing.T) {
 	go func() { _, _ = getBody(proxyClient(addr, nil), "http://allowed.test/") }()
 	<-started
 
-	closed := make(chan struct{})
-	go func() {
-		_ = p.Close()
-		close(closed)
-	}()
-	time.Sleep(200 * time.Millisecond)
-	select {
-	case <-closed:
-		t.Fatal("Close returned before the cut waited for the request")
-	default:
-	}
+	require.NoError(t, p.Close())
 	_, err := net.DialTimeout("tcp", addr, time.Second)
-	assert.Error(t, err, "the listener accepted during the cut")
-	<-closed
+	assert.Error(t, err, "the listener accepted after Close")
 }
 
-func TestLifecycle_CloseWritesTheCloseNotifyBeforeClosingTheSocket(t *testing.T) {
+func TestClose_WritesTheCloseNotifyBeforeClosingTheSocket(t *testing.T) {
 	p, ca := newTLSProxy(t)
 	ln := newPipeListener()
 	go func() { _ = p.Serve(ln) }()
@@ -2304,16 +2189,16 @@ func TestLifecycle_CloseWritesTheCloseNotifyBeforeClosingTheSocket(t *testing.T)
 	resp, err = http.ReadResponse(tbr, nil)
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
-	waitForSessions(t, p, 1)
+	waitForReturnedHandler(t, waitForSessions(t, p, 1)[0])
 
 	go func() { _ = p.Close() }()
 	// The pipe has no buffer, so the close_notify waits for this read.
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(closeTimeout / 2)
 	_, _ = io.ReadAll(tbr)
 	assert.Equal(t, byte(tlsAlert), rec.lastRecord(), "the socket closed before the close_notify")
 }
 
-func TestLifecycle_ShutdownReturnsOnceACloseCutItsDrain(t *testing.T) {
+func TestShutdown_ReturnsOnceCloseInterruptsIt(t *testing.T) {
 	p, ca := newTLSProxy(t)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -2336,12 +2221,12 @@ func TestLifecycle_ShutdownReturnsOnceACloseCutItsDrain(t *testing.T) {
 	select {
 	case err := <-shutdown:
 		assert.ErrorIs(t, err, ErrProxyClosed)
-	case <-time.After(alertWriteTimeout):
-		t.Fatal("Shutdown waited for a handler that ignores its context after Close cut the drain")
+	case <-time.After(flushTimeout):
+		t.Fatal("Shutdown waited for a handler that ignores its context after Close interrupted it")
 	}
 }
 
-func TestLifecycle_CutGivesAResponseDelimitedByTheCloseItsFailedEnd(t *testing.T) {
+func TestClose_GivesAResponseDelimitedByTheCloseItsFailedEnd(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body func(ctx context.Context) io.Reader
@@ -2378,7 +2263,7 @@ func TestLifecycle_CutGivesAResponseDelimitedByTheCloseItsFailedEnd(t *testing.T
 	}
 }
 
-func TestLifecycle_CloseGivesATerminatedResponseDelimitedByTheCloseItsFailedEnd(t *testing.T) {
+func TestClose_GivesATerminatedResponseDelimitedByTheCloseItsFailedEnd(t *testing.T) {
 	for _, how := range []string{"Session.Close", "Proxy.Close"} {
 		t.Run(how, func(t *testing.T) {
 			p, ca := newTLSProxy(t)
@@ -2406,12 +2291,12 @@ func TestLifecycle_CloseGivesATerminatedResponseDelimitedByTheCloseItsFailedEnd(
 			require.NoError(t, raw.SetReadDeadline(time.Now().Add(3*time.Second)))
 			_, err = io.ReadAll(resp.Body)
 			assert.Error(t, err, "the truncated response read as complete")
-			assert.NotEqual(t, byte(tlsAlert), rec.lastRecord(), "the cut wrote a close_notify after a truncated response")
+			assert.NotEqual(t, byte(tlsAlert), rec.lastRecord(), "Close wrote a close_notify after a truncated response")
 		})
 	}
 }
 
-func TestLifecycle_CloseResetsAnHTTP2RequestIgnoringItsContext(t *testing.T) {
+func TestClose_EndsAnHTTP2RequestIgnoringItsContext(t *testing.T) {
 	p := testProxy(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -2432,12 +2317,11 @@ func TestLifecycle_CloseResetsAnHTTP2RequestIgnoringItsContext(t *testing.T) {
 	start := time.Now()
 	go func() { _ = p.Close() }()
 	err := <-got
-	_, reset := errors.AsType[http2.StreamError](err)
-	assert.True(t, reset, "the request got %v", err)
-	assert.Less(t, time.Since(start), alertWriteTimeout/2)
+	assert.Error(t, err)
+	assert.Less(t, time.Since(start), flushTimeout/2)
 }
 
-func TestLifecycle_CutServesNoRequestReadAfterItsStart(t *testing.T) {
+func TestClose_ServesNoRequestReadAfterItsStart(t *testing.T) {
 	p := testProxy(t)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -2456,17 +2340,17 @@ func TestLifecycle_CutServesNoRequestReadAfterItsStart(t *testing.T) {
 	<-started
 
 	go func() { _ = p.Close() }()
-	// The cut waits on the blocked handler, with the idle connection still open.
+	// Close waits on the blocked handler, with the idle connection still open.
 	time.Sleep(200 * time.Millisecond)
 	require.NoError(t, idle.SetDeadline(time.Now().Add(3*time.Second)))
 	_, err = io.WriteString(idle, "GET http://late.test/ HTTP/1.1\r\nHost: late.test\r\n\r\n")
 	require.NoError(t, err)
 	_, err = http.ReadResponse(bufio.NewReader(idle), nil)
-	assert.Error(t, err, "a request read during the cut got a response")
-	assert.False(t, late.Load(), "the handler of a request read during the cut ran")
+	assert.Error(t, err, "a request read during Close got a response")
+	assert.False(t, late.Load(), "the handler of a request read during Close ran")
 }
 
-func TestLifecycle_CutResetsAPendingSession(t *testing.T) {
+func TestClose_ResetsAPendingSession(t *testing.T) {
 	for _, mode := range []string{"CONNECT", "SOCKS5", "transparent"} {
 		t.Run(mode, func(t *testing.T) {
 			p := testProxy(t, WithSniffTimeout(10*time.Second))
@@ -2499,7 +2383,7 @@ func TestLifecycle_CutResetsAPendingSession(t *testing.T) {
 	}
 }
 
-func TestLifecycle_ServeConnAfterTheCutResetsItsConnection(t *testing.T) {
+func TestClose_ServeConnAfterTheCloseResetsItsConnection(t *testing.T) {
 	p := testProxy(t)
 	require.NoError(t, p.Close())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2516,41 +2400,6 @@ func TestLifecycle_ServeConnAfterTheCutResetsItsConnection(t *testing.T) {
 	assert.ErrorIs(t, err, syscall.ECONNRESET)
 }
 
-func TestLifecycle_CutRefusesASOCKS5RequestReadDuringIt(t *testing.T) {
-	p := testProxy(t)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	started := make(chan struct{}, 1)
-	var ran atomic.Bool
-	p.MustAdd("allowed.test/", blockingHandler(started, release))
-	p.MustAdd[TCP]("plain.test", func(*TCPCtx) error {
-		ran.Store(true)
-		return nil
-	})
-	addr := startProxy(t, p)
-	socks, err := net.Dial("tcp", startSOCKS5(t, p))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = socks.Close() })
-	require.NoError(t, socks.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err = socks.Write([]byte{0x05, 0x01, 0x00})
-	require.NoError(t, err)
-	method := make([]byte, 2)
-	_, err = io.ReadFull(socks, method)
-	require.NoError(t, err)
-	go func() { _, _ = getBody(proxyClient(addr, nil), "http://allowed.test/") }()
-	<-started
-
-	go func() { _ = p.Close() }()
-	// The cut waits on the blocked handler.
-	time.Sleep(200 * time.Millisecond)
-	_, err = socks.Write(append([]byte{0x05, 0x01, 0x00, 0x03, byte(len("plain.test"))}, "plain.test\x00\x19x"...))
-	require.NoError(t, err)
-	reply := make([]byte, 10)
-	_, err = io.ReadFull(socks, reply)
-	assert.ErrorIs(t, err, syscall.ECONNRESET, "a SOCKS5 request read during the cut got %x", reply)
-	assert.False(t, ran.Load(), "the handler of a session registered during the cut ran")
-}
-
 type endlessBody struct{ pause time.Duration }
 
 func (e endlessBody) Read(b []byte) (int, error) {
@@ -2562,7 +2411,7 @@ func (e endlessBody) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-func TestLifecycle_CutEndsAResponseInFlightAtOnce(t *testing.T) {
+func TestClose_EndsAResponseInFlightAtOnce(t *testing.T) {
 	for _, proto := range []string{"h1", "h2c", "h3"} {
 		for _, client := range []string{"reading", "stalled"} {
 			t.Run(proto+"/"+client, func(t *testing.T) {
@@ -2602,46 +2451,14 @@ func TestLifecycle_CutEndsAResponseInFlightAtOnce(t *testing.T) {
 				// Close waits T at most for the client's FIN in the normal end of its connection.
 				go func() { _ = p.Close() }()
 				_, err = io.Copy(io.Discard, resp.Body)
-				assert.Error(t, err, "the response the cut ended reads as complete")
+				assert.Error(t, err, "the response Close ended reads as complete")
 				assert.Less(t, time.Since(start), 500*time.Millisecond, "the response in flight outlived the requests phase")
 			})
 		}
 	}
 }
 
-func TestLifecycle_CloseSendsAGoawayFirst(t *testing.T) {
-	p := testProxy(t)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	started := make(chan struct{}, 1)
-	p.MustAdd("allowed.test/", blockingHandler(started, release))
-	raw, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = raw.Close() })
-	_, err = raw.Write([]byte(http2.ClientPreface))
-	require.NoError(t, err)
-	fr := http2.NewFramer(raw, raw)
-	require.NoError(t, fr.WriteSettings())
-	var buf bytes.Buffer
-	enc := hpack.NewEncoder(&buf)
-	for _, f := range [][2]string{{":method", "GET"}, {":scheme", "http"}, {":authority", "allowed.test"}, {":path", "/"}} {
-		require.NoError(t, enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]}))
-	}
-	require.NoError(t, fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: buf.Bytes(), EndHeaders: true, EndStream: true}))
-	<-started
-
-	go func() { _ = p.Close() }()
-	require.NoError(t, raw.SetReadDeadline(time.Now().Add(500*time.Millisecond)))
-	for {
-		f, rerr := fr.ReadFrame()
-		require.NoError(t, rerr, "the connection ended with no GOAWAY")
-		if _, ok := f.(*http2.GoAwayFrame); ok {
-			return
-		}
-	}
-}
-
-func TestLifecycle_DrainLeavesTheContextOfAnAdmittedSession(t *testing.T) {
+func TestShutdown_LeavesTheContextOfAnAdmittedSession(t *testing.T) {
 	for _, mode := range []string{"CONNECT", "transparent", "SOCKS5"} {
 		t.Run(mode, func(t *testing.T) {
 			p, ca := newTLSProxy(t)
@@ -2687,7 +2504,7 @@ func TestLifecycle_DrainLeavesTheContextOfAnAdmittedSession(t *testing.T) {
 			go func() { _ = p.Shutdown(ctx) }()
 			select {
 			case <-ended:
-				t.Error("the drain ended the context of a session admitted before it")
+				t.Error("the shutdown ended the context of a session admitted before it")
 			case <-time.After(500 * time.Millisecond):
 			}
 			close(release)
@@ -2695,50 +2512,7 @@ func TestLifecycle_DrainLeavesTheContextOfAnAdmittedSession(t *testing.T) {
 	}
 }
 
-func TestLifecycle_DrainServesAnHTTP1RequestReadDuringIt(t *testing.T) {
-	p := testProxy(t)
-	p.MustAdd("allowed.test/", okHandler)
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	// The connection is accepted before the drain and sends its request after the start.
-	time.Sleep(50 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	go func() { _ = p.Shutdown(ctx) }()
-	time.Sleep(200 * time.Millisecond)
-
-	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
-	_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-	require.NoError(t, err)
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err, "the request read during the drain got no response")
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.True(t, resp.Close, "the response of a request read during the drain keeps the connection")
-}
-
-func TestLifecycle_DrainRefusesAnHTTP1ConnectReadDuringIt(t *testing.T) {
-	p := testProxy(t)
-	p.MustAdd[TCP]("plain.test", noopStream)
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	time.Sleep(50 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	go func() { _ = p.Shutdown(ctx) }()
-	time.Sleep(200 * time.Millisecond)
-
-	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
-	_, err = io.WriteString(conn, "CONNECT plain.test:25 HTTP/1.1\r\nHost: plain.test:25\r\n\r\n")
-	require.NoError(t, err)
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-	assert.True(t, resp.Close)
-}
-
-func TestLifecycle_DrainEndsAnIdleHTTP3FrontAfterItsGoaway(t *testing.T) {
+func TestShutdown_EndsAnIdleHTTP3FrontAfterItsGoaway(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p, err := New(WithCA(ca))
@@ -2757,14 +2531,14 @@ func TestLifecycle_DrainEndsAnIdleHTTP3FrontAfterItsGoaway(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	require.NoError(t, p.Shutdown(ctx))
-	assert.Less(t, time.Since(start), 2*time.Second, "the drain waited for an idle HTTP/3 connection")
+	assert.Less(t, time.Since(start), 2*time.Second, "the shutdown waited for an idle HTTP/3 connection")
 	select {
 	case <-conn.Context().Done():
 		var appErr *quic.ApplicationError
 		require.ErrorAs(t, context.Cause(conn.Context()), &appErr)
 		assert.EqualValues(t, http3.ErrCodeNoError, appErr.ErrorCode)
 	case <-time.After(time.Second):
-		t.Fatal("the idle HTTP/3 connection outlived the drain")
+		t.Fatal("the idle HTTP/3 connection outlived the shutdown")
 	}
 }
 
@@ -2798,36 +2572,6 @@ func TestServe_CallerTLSListenerServesBothProtocols(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "ok", body)
 		})
-	}
-}
-
-func TestLifecycle_DrainSendsALateHTTP2ConnectionItsGoaway(t *testing.T) {
-	p := testProxy(t)
-	p.MustAdd("allowed.test/", okHandler)
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	time.Sleep(50 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
-	go func() { _ = p.Shutdown(ctx) }()
-	time.Sleep(200 * time.Millisecond)
-
-	// The preface reaches the HTTP/2 server after the drain shut it down.
-	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
-	_, err = io.WriteString(conn, http2.ClientPreface)
-	require.NoError(t, err)
-	fr := http2.NewFramer(conn, conn)
-	require.NoError(t, fr.WriteSettings())
-	for {
-		f, err := fr.ReadFrame()
-		require.NoError(t, err, "the late HTTP/2 connection got no GOAWAY")
-		if sf, ok := f.(*http2.SettingsFrame); ok && !sf.IsAck() {
-			_ = fr.WriteSettingsAck()
-		}
-		if _, ok := f.(*http2.GoAwayFrame); ok {
-			return
-		}
 	}
 }
 
@@ -2889,7 +2633,7 @@ func TestServe_FrontOutlivesTheFileDescriptorLimit(t *testing.T) {
 	}
 }
 
-func TestLifecycle_DrainEndsAFrontConnectionThatSentNothing(t *testing.T) {
+func TestShutdown_EndsAFrontConnectionThatSentNothing(t *testing.T) {
 	p := testProxy(t)
 	p.MustAdd("allowed.test/", okHandler)
 	addr := startProxy(t, p)
@@ -2900,12 +2644,16 @@ func TestLifecycle_DrainEndsAFrontConnectionThatSentNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	err = p.Shutdown(ctx)
-	require.NoError(t, err, "an idle connection to an HTTP front ends with the drain")
+	require.NoError(t, err, "an idle connection to an HTTP front ends with the shutdown")
 }
 
 func TestServe_CallerTLS12ListenerSendsItsCloseNotifyFirst(t *testing.T) {
 	p := testProxy(t)
-	p.MustAdd("allowed.test/", okHandler)
+	got := make(chan *Session, 1)
+	p.MustAdd("allowed.test/", func(c *HTTPCtx) (*http.Response, error) {
+		got <- c.Session()
+		return okHandler(c)
+	})
 	cert, err := p.cfg.ca.Leaf("127.0.0.1")
 	require.NoError(t, err)
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2925,6 +2673,7 @@ func TestServe_CallerTLS12ListenerSendsItsCloseNotifyFirst(t *testing.T) {
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
+	waitForReturnedHandler(t, <-got)
 	start := time.Now()
 	go func() { _ = p.Close() }()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -2934,7 +2683,7 @@ func TestServe_CallerTLS12ListenerSendsItsCloseNotifyFirst(t *testing.T) {
 	assert.Equal(t, byte(tlsAlert), rec.lastRecord(), "the connection ended without a close_notify")
 }
 
-func TestLifecycle_DrainEndsATLSFrontConnectionThatBeganNoRequest(t *testing.T) {
+func TestShutdown_EndsATLSFrontConnectionThatBeganNoRequest(t *testing.T) {
 	for _, rht := range []time.Duration{10 * time.Second, 0} {
 		t.Run(rht.String(), func(t *testing.T) {
 			ca, err := GenerateCA()
@@ -2951,14 +2700,14 @@ func TestLifecycle_DrainEndsATLSFrontConnectionThatBeganNoRequest(t *testing.T) 
 			start := time.Now()
 			err = p.Shutdown(ctx)
 			require.NoError(t, err)
-			// The drain ends it T after the start, and its normal end waits up to T for the FIN of
+			// The shutdown ends it at its start, and its normal end waits up to flushTimeout for the FIN of
 			// a client that reads nothing.
-			require.Less(t, time.Since(start), 2*alertWriteTimeout+500*time.Millisecond)
+			require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond)
 		})
 	}
 }
 
-func TestLifecycle_DrainEndsATerminatedConnectionThatBeganNoRequest(t *testing.T) {
+func TestShutdown_EndsATerminatedConnectionThatBeganNoRequest(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p := testProxyWithCA(t, ca)
@@ -2981,10 +2730,10 @@ func TestLifecycle_DrainEndsATerminatedConnectionThatBeganNoRequest(t *testing.T
 	err = p.Shutdown(ctx)
 	require.NoError(t, err)
 	// T to begin a request, then the normal end, its read and discard bounded by T.
-	require.Less(t, time.Since(start), 2*alertWriteTimeout+alertWriteTimeout/2)
+	require.Less(t, time.Since(start), 2*flushTimeout+flushTimeout/2)
 }
 
-func TestLifecycle_ConcurrentShutdownsReturnOnceDrained(t *testing.T) {
+func TestShutdown_ConcurrentCallsReturnOnceItCompleted(t *testing.T) {
 	p := testProxy(t)
 	p.MustAdd("allowed.test/", okHandler)
 	addr := startProxy(t, p)
@@ -3013,7 +2762,7 @@ func TestLifecycle_ConcurrentShutdownsReturnOnceDrained(t *testing.T) {
 	}
 }
 
-func TestLifecycle_DrainEndsAnIdleHTTP3ConnectionAfterItsGOAWAY(t *testing.T) {
+func TestShutdown_EndsAnIdleHTTP3ConnectionAfterItsGOAWAY(t *testing.T) {
 	dials := map[string]func(t *testing.T, p *Proxy, ca *CA) *quic.Conn{
 		"front": func(t *testing.T, p *Proxy, ca *CA) *quic.Conn {
 			front, _ := startQUICFront(t, p, ca)
@@ -3061,10 +2810,10 @@ func TestLifecycle_DrainEndsAnIdleHTTP3ConnectionAfterItsGOAWAY(t *testing.T) {
 			}
 			select {
 			case <-qc.Context().Done():
-			case <-time.After(3 * alertWriteTimeout):
-				t.Fatalf("the idle connection is still open %v after the start of the drain", time.Since(start))
+			case <-time.After(3 * flushTimeout):
+				t.Fatalf("the idle connection is still open %v after the start of the shutdown", time.Since(start))
 			}
-			assert.GreaterOrEqual(t, time.Since(start), alertWriteTimeout, "a request accepted before the GOAWAY has T to reach its handler")
+			assert.GreaterOrEqual(t, time.Since(start), flushTimeout, "a request accepted before the GOAWAY has T to reach its handler")
 			appErr, ok := errors.AsType[*quic.ApplicationError](context.Cause(qc.Context()))
 			require.True(t, ok, "the connection ended with %v", context.Cause(qc.Context()))
 			assert.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
@@ -3074,7 +2823,7 @@ func TestLifecycle_DrainEndsAnIdleHTTP3ConnectionAfterItsGOAWAY(t *testing.T) {
 	}
 }
 
-func TestLifecycle_DrainServesAnHTTP3RequestPastTheIdleEnd(t *testing.T) {
+func TestShutdown_ServesAnHTTP3RequestPastTheIdleEnd(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	resolver := &fakeResolver{addrs: map[string][]netip.Addr{h3Authority: {netip.MustParseAddr("127.0.0.1")}}}
@@ -3083,7 +2832,7 @@ func TestLifecycle_DrainServesAnHTTP3RequestPastTheIdleEnd(t *testing.T) {
 	started := make(chan struct{})
 	p.MustAdd(h3Authority+"/+{any}", func(c *HTTPCtx) (*http.Response, error) {
 		close(started)
-		time.Sleep(2*alertWriteTimeout + 500*time.Millisecond)
+		time.Sleep(2*flushTimeout + 500*time.Millisecond)
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("served"))}, nil
 	})
 	front, _ := startQUICFront(t, p, ca)
@@ -3138,72 +2887,7 @@ func TestServe_CallerTLSListenerSessionContextEnds(t *testing.T) {
 	}
 }
 
-func TestServeQUIC_ConnectionReachingTheDrainedServerGetsItsGOAWAY(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p, err := New(WithCA(ca))
-	require.NoError(t, err)
-	front, _ := startQUICFront(t, p, ca)
-	// The shared server is shut down as the drain does, before this connection reaches it.
-	require.NoError(t, p.srv.h3.Shutdown(t.Context()))
-
-	pc, err := loopbackUDP()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = pc.Close() })
-	qc, err := quic.Dial(t.Context(), pc, net.UDPAddrFromAddrPort(front),
-		&tls.Config{ServerName: "127.0.0.1", RootCAs: poolOf(ca), NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13},
-		&quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 3 * time.Second, EnableDatagrams: true})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = qc.CloseWithError(0, "") })
-	hc, err := newH3Conn(qc)
-	require.NoError(t, err)
-	select {
-	case <-hc.goaway:
-	case <-qc.Context().Done():
-		t.Fatalf("the connection ended with %v and no GOAWAY", context.Cause(qc.Context()))
-	case <-time.After(3 * time.Second):
-		t.Fatal("no GOAWAY")
-	}
-}
-
-func TestServeQUIC_TerminatedConnectionReachingTheDrainedServerGetsItsGOAWAY(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p, err := New(WithCA(ca))
-	require.NoError(t, err)
-	p.MustAdd(h3Authority+"/", okHandler)
-	addr := startQUIC(t, p)
-	first := dialRawQUIC(t, addr, ca, "h3")
-	_, err = newH3Conn(first)
-	require.NoError(t, err)
-	var d *quicDemux
-	p.srv.mu.Lock()
-	for q := range p.srv.quics {
-		d = q
-	}
-	p.srv.mu.Unlock()
-	require.NotNil(t, d)
-	d.mu.Lock()
-	h3 := d.h3
-	d.mu.Unlock()
-	require.NotNil(t, h3)
-	// The shared server is shut down as the drain does, before the next connection reaches it.
-	require.NoError(t, first.CloseWithError(0, ""))
-	require.NoError(t, h3.Shutdown(t.Context()))
-
-	qc := dialRawQUIC(t, addr, ca, "h3")
-	hc, err := newH3Conn(qc)
-	require.NoError(t, err)
-	select {
-	case <-hc.goaway:
-	case <-qc.Context().Done():
-		t.Fatalf("the connection ended with %v and no GOAWAY", context.Cause(qc.Context()))
-	case <-time.After(3 * time.Second):
-		t.Fatal("no GOAWAY")
-	}
-}
-
-func TestLifecycle_HeaderTimeoutLeavesNoConnectionRecorded(t *testing.T) {
+func TestServer_HeaderTimeoutLeavesNoConnectionRecorded(t *testing.T) {
 	p := testProxy(t, WithReadHeaderTimeout(200*time.Millisecond))
 	p.MustAdd("allowed.test/", okHandler)
 	addr := startProxy(t, p)
@@ -3214,45 +2898,12 @@ func TestLifecycle_HeaderTimeoutLeavesNoConnectionRecorded(t *testing.T) {
 	}
 	time.Sleep(1500 * time.Millisecond)
 	p.srv.mu.Lock()
-	fronts := len(p.srv.fronts)
+	recorded := len(p.srv.sessions) + len(p.srv.conns)
 	p.srv.mu.Unlock()
-	require.Zero(t, fronts)
-	require.Zero(t, countFresh(p), "a connection the proxy ended is still recorded in fresh")
+	require.Zero(t, recorded, "a connection the proxy ended is still recorded")
 }
 
-func TestLifecycle_DrainServesARequestWhoseHeaderStraddlesT(t *testing.T) {
-	p := testProxy(t)
-	p.MustAdd("allowed.test/", okHandler)
-	addr := startProxy(t, p)
-	conn, err := net.Dial("tcp", addr)
-	require.NoError(t, err)
-	defer conn.Close()
-	_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\n")
-	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
-	shut := make(chan error, 1)
-	go func() { shut <- p.Shutdown(ctx) }()
-	time.Sleep(alertWriteTimeout + 300*time.Millisecond)
-	_, err = io.WriteString(conn, "Host: allowed.test\r\n\r\n")
-	require.NoError(t, err)
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err, "a request is served when its first bytes arrived before the drain")
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.True(t, resp.Close)
-	require.NoError(t, <-shut)
-}
-
-// countFresh counts the connections the drain would end for having read no byte.
-func countFresh(p *Proxy) int {
-	n := 0
-	p.srv.fresh.Range(func(_, _ any) bool { n++; return true })
-	return n
-}
-
-func TestLifecycle_DrainGivesAnIdleTLSConnectionItsNormalEnd(t *testing.T) {
+func TestShutdown_GivesAnIdleTLSConnectionItsNormalEnd(t *testing.T) {
 	t.Run("front", func(t *testing.T) {
 		ca, err := GenerateCA()
 		require.NoError(t, err)
@@ -3296,40 +2947,7 @@ func TestLifecycle_DrainGivesAnIdleTLSConnectionItsNormalEnd(t *testing.T) {
 	})
 }
 
-func TestLifecycle_DrainServesATerminatedRequestWhoseHeaderStraddlesT(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca)
-	p.MustAdd("allowed.test/", okHandler)
-	client, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer client.Close()
-	_, err = io.WriteString(client, "CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n")
-	require.NoError(t, err)
-	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	tc := tls.Client(client, &tls.Config{RootCAs: ca.CertPool(), ServerName: "allowed.test", NextProtos: []string{"http/1.1"}})
-	require.NoError(t, tc.Handshake())
-	_, err = io.WriteString(tc, "GET / HTTP/1.1\r\n")
-	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
-	shut := make(chan error, 1)
-	go func() { shut <- p.Shutdown(ctx) }()
-	time.Sleep(alertWriteTimeout + 300*time.Millisecond)
-	_, err = io.WriteString(tc, "Host: allowed.test\r\n\r\n")
-	require.NoError(t, err)
-	require.NoError(t, tc.SetReadDeadline(time.Now().Add(3*time.Second)))
-	resp, err = http.ReadResponse(bufio.NewReader(tc), nil)
-	require.NoError(t, err, "a request is served when its first bytes arrived before the drain")
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NoError(t, <-shut)
-}
-
-func TestLifecycle_ShutdownWaitsForAConnectionAcceptedAtItsStart(t *testing.T) {
+func TestShutdown_WaitsForAConnectionAcceptedAtItsStart(t *testing.T) {
 	var once sync.Once
 	started := make(chan struct{})
 	p := testProxy(t)
@@ -3361,116 +2979,6 @@ func TestLifecycle_ShutdownWaitsForAConnectionAcceptedAtItsStart(t *testing.T) {
 	require.GreaterOrEqual(t, returned, ended-50*time.Millisecond, "Shutdown returned before the front connection ended")
 }
 
-func TestLifecycle_DrainServesAnHTTP3FrontConnectionInItsHandshake(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca)
-	p.MustAdd("allowed.test/", okHandler)
-	addr, _ := startQUICFront(t, p, ca)
-
-	udp, err := loopbackUDP()
-	require.NoError(t, err)
-	defer udp.Close()
-	pc := &heldPC{PacketConn: udp, release: time.Now().Add(400 * time.Millisecond)}
-	type result struct {
-		status int
-		err    error
-	}
-	res := make(chan result, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		conn, err := quic.Dial(ctx, pc, net.UDPAddrFromAddrPort(addr), &tls.Config{
-			RootCAs: poolOf(ca), ServerName: "127.0.0.1", NextProtos: []string{http3.NextProtoH3}, MinVersion: tls.VersionTLS13,
-		}, &quic.Config{EnableDatagrams: true})
-		if err != nil {
-			res <- result{err: err}
-			return
-		}
-		defer conn.CloseWithError(0, "")
-		tr := &http3.Transport{}
-		cc := tr.NewClientConn(conn)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://allowed.test/", nil)
-		resp, err := cc.RoundTrip(req)
-		if err != nil {
-			res <- result{err: err}
-			return
-		}
-		_ = resp.Body.Close()
-		res <- result{status: resp.StatusCode}
-	}()
-	time.Sleep(100 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
-	require.NoError(t, p.Shutdown(ctx))
-	r := <-res
-	require.NoError(t, r.err, "a front connection is served when its handshake began before the drain")
-	assert.Equal(t, http.StatusOK, r.status)
-}
-
-func TestLifecycle_DrainServesAnHTTP3FrontConnectionThatReachesItsServerLate(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca)
-	p.MustAdd("allowed.test/*{any}", func(c *HTTPCtx) (*http.Response, error) {
-		d, _ := time.ParseDuration(strings.TrimPrefix(c.Request().URL.Path, "/"))
-		time.Sleep(d)
-		return Text(http.StatusOK, "ok"), nil
-	})
-	h1addr := startProxy(t, p)
-	addr, _ := startQUICFront(t, p, ca)
-
-	h1done := make(chan error, 1)
-	go func() {
-		resp, err := proxyClient(h1addr, nil).Get("http://allowed.test/900ms")
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-		h1done <- err
-	}()
-
-	udp, err := loopbackUDP()
-	require.NoError(t, err)
-	defer udp.Close()
-	pc := &heldPC{PacketConn: udp, release: time.Now().Add(300 * time.Millisecond)}
-	type result struct {
-		status int
-		err    error
-		at     time.Time
-	}
-	res := make(chan result, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		conn, err := quic.Dial(ctx, pc, net.UDPAddrFromAddrPort(addr), &tls.Config{
-			RootCAs: poolOf(ca), ServerName: "127.0.0.1", NextProtos: []string{http3.NextProtoH3}, MinVersion: tls.VersionTLS13,
-		}, &quic.Config{EnableDatagrams: true})
-		if err != nil {
-			res <- result{err: err, at: time.Now()}
-			return
-		}
-		defer conn.CloseWithError(0, "")
-		cc := (&http3.Transport{}).NewClientConn(conn)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://allowed.test/1200ms", nil)
-		resp, err := cc.RoundTrip(req)
-		if err != nil {
-			res <- result{err: err, at: time.Now()}
-			return
-		}
-		_, err = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		res <- result{status: resp.StatusCode, err: err, at: time.Now()}
-	}()
-	time.Sleep(100 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	require.NoError(t, p.Shutdown(ctx))
-	require.NoError(t, <-h1done)
-	r := <-res
-	require.NoError(t, r.err, "an HTTP/3 connection that reached its server after the start drains")
-	assert.Equal(t, http.StatusOK, r.status)
-}
-
 // heldPC delays every packet after the first until release, which stretches a handshake.
 type heldPC struct {
 	net.PacketConn
@@ -3485,69 +2993,6 @@ func (d *heldPC) WriteTo(b []byte, addr net.Addr) (int, error) {
 		}
 	}
 	return d.PacketConn.WriteTo(b, addr)
-}
-
-func TestLifecycle_CutResetsAnHTTP3RequestNoHandlerProcessed(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	resolver := &fakeResolver{addrs: map[string][]netip.Addr{h3Authority: {netip.MustParseAddr("127.0.0.1")}}}
-	p, err := New(WithCA(ca), WithNameResolver(resolver))
-	require.NoError(t, err)
-	p.MustAdd(h3Authority+"/+{any}", okHandler)
-	front, _ := startQUICFront(t, p, ca)
-	cc := masqueClient(t, front, ca)
-	// A cut refuses every request read after its start.
-	p.srv.requests.cutAll()
-	_, err = getThrough(cc, "https://"+h3Authority+"/")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "H3_REQUEST_REJECTED")
-}
-
-func TestLifecycle_DrainServesTheFirstRequestOfALateHTTP2Connection(t *testing.T) {
-	p := testProxy(t)
-	p.MustAdd("allowed.test/", okHandler)
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	time.Sleep(50 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
-	go func() { _ = p.Shutdown(ctx) }()
-	time.Sleep(200 * time.Millisecond)
-
-	// The preface and the first request reach the HTTP/2 server after the drain shut it down.
-	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
-	_, err = io.WriteString(conn, http2.ClientPreface)
-	require.NoError(t, err)
-	fr := http2.NewFramer(conn, conn)
-	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
-	require.NoError(t, fr.WriteSettings())
-	var buf bytes.Buffer
-	enc := hpack.NewEncoder(&buf)
-	for _, f := range []hpack.HeaderField{
-		{Name: ":method", Value: http.MethodGet},
-		{Name: ":scheme", Value: "http"},
-		{Name: ":authority", Value: "allowed.test"},
-		{Name: ":path", Value: "/"},
-	} {
-		require.NoError(t, enc.WriteField(f))
-	}
-	require.NoError(t, fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: buf.Bytes(), EndHeaders: true, EndStream: true}))
-	for {
-		f, err := fr.ReadFrame()
-		require.NoError(t, err, "the late HTTP/2 connection ended before its request was answered")
-		switch f := f.(type) {
-		case *http2.SettingsFrame:
-			if !f.IsAck() {
-				_ = fr.WriteSettingsAck()
-			}
-		case *http2.MetaHeadersFrame:
-			assert.Equal(t, "200", f.PseudoValue("status"))
-			return
-		case *http2.GoAwayFrame:
-			require.GreaterOrEqual(t, f.LastStreamID, uint32(1), "the GOAWAY refused the first request")
-		}
-	}
 }
 
 func TestServe_ReadHeaderTimeoutCountsFromTheAccept(t *testing.T) {
@@ -3575,27 +3020,31 @@ func TestShutdown_DeadlineReportedWithADatagramFlow(t *testing.T) {
 		origin := udpEchoOrigin(t)
 		p, err := New()
 		require.NoError(t, err)
-		p.MustAdd[UDP](origin.String(), func(c *DatagramCtx) error { return c.Forward() })
+		entered := make(chan struct{})
+		p.MustAdd[UDP](origin.String(), func(c *DatagramCtx) error {
+			close(entered)
+			<-c.Context().Done()
+			return nil
+		})
 		_, proxyAddr := startTProxyQUIC(t, p, origin)
 		client, _ := udpClient(t)
 		sendTo(t, client, proxyAddr, "x")
-		_, err = readDatagram(t, client, 3*time.Second)
-		require.NoError(t, err)
+		<-entered
 
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		err = p.Shutdown(ctx)
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) {
 			lost++
-			t.Logf("Shutdown returned %v after its deadline cut the drain", err)
+			t.Logf("Shutdown returned %v after its deadline", err)
 		}
 	}
 	if lost > 0 {
-		t.Errorf("%d of %d Shutdown calls did not report the deadline that cut them", lost, runs)
+		t.Errorf("%d of %d Shutdown calls did not report their deadline", lost, runs)
 	}
 }
 
-func TestLifecycle_AdmissionDuringACutIsAFailedEnd(t *testing.T) {
+func TestClose_AdmissionDuringACloseIsAFailedEnd(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p := testProxyWithCA(t, ca)
@@ -3623,7 +3072,7 @@ func TestLifecycle_AdmissionDuringACutIsAFailedEnd(t *testing.T) {
 	t.Logf("handshake %v, read %v", herr, rerr)
 	<-closed
 	if herr == nil && errors.Is(rerr, io.EOF) {
-		t.Errorf("an admission refused by the cut ended with a close_notify, the normal end of TLS")
+		t.Errorf("an admission refused by Close ended with a close_notify, the normal end of TLS")
 	}
 }
 
@@ -3658,13 +3107,13 @@ func http3RequestInFlightEnd(t *testing.T, viaSession bool) error {
 	return err
 }
 
-func TestLifecycle_CutFailsAnHTTP3ConnectionWithARequestInFlight(t *testing.T) {
+func TestClose_FailsAnHTTP3ConnectionWithARequestInFlight(t *testing.T) {
 	err := http3RequestInFlightEnd(t, false)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "H3_NO_ERROR", "the connection got its normal end with a request in flight")
 }
 
-func TestLifecycle_SessionCloseFailsAnHTTP3ConnectionWithARequestInFlight(t *testing.T) {
+func TestSession_CloseFailsAnHTTP3ConnectionWithARequestInFlight(t *testing.T) {
 	err := http3RequestInFlightEnd(t, true)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "H3_NO_ERROR", "the connection got its normal end with a request in flight")
@@ -3681,12 +3130,12 @@ func TestServer_ReadHeaderTimeoutFailsAFrontConnection(t *testing.T) {
 			_, _ = io.WriteString(conn, sent)
 			got := peerEnd(conn, 3*time.Second)
 			t.Logf("client read %s", got)
-			require.Equal(t, "RST", got, "the read header timeout is a failed end, docs/lifecycle.md Timers")
+			require.Equal(t, "RST", got, "the read header timeout is a failed end")
 		})
 	}
 }
 
-func TestShutdown_ReportsACutCloseStarted(t *testing.T) {
+func TestShutdown_ReportsThatCloseInterruptedIt(t *testing.T) {
 	p := testProxy(t)
 	began := make(chan struct{}, 1)
 	p.MustAdd("allowed.test/", func(c *HTTPCtx) (*http.Response, error) {
@@ -3708,70 +3157,11 @@ func TestShutdown_ReportsACutCloseStarted(t *testing.T) {
 	go func() { _ = p.Close() }()
 	err = <-res
 	t.Logf("Shutdown returned %v", err)
-	require.ErrorIs(t, err, ErrProxyClosed, "Close started the cut")
-	require.NotErrorIs(t, err, context.DeadlineExceeded, "the context did not start the cut")
+	require.ErrorIs(t, err, ErrProxyClosed, "Close started the end")
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "the context did not end it")
 }
 
-func TestServer_LateHTTP2ServerOfAConnectionWithNoPreface(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p, err := New(WithCA(ca))
-	require.NoError(t, err)
-	addr, pool := startProxyTLS(t, p, ca)
-	raw, err := net.Dial("tcp", addr)
-	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	res := make(chan error, 1)
-	go func() { res <- p.Shutdown(ctx) }()
-	time.Sleep(200 * time.Millisecond)
-	tc := tls.Client(raw, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", NextProtos: []string{"h2"}})
-	require.NoError(t, tc.Handshake())
-	require.Equal(t, "h2", tc.ConnectionState().NegotiatedProtocol)
-	_ = tc.Close()
-	t.Logf("Shutdown returned %v", <-res)
-	time.Sleep(2 * time.Second)
-	buf := make([]byte, 1<<20)
-	stacks := string(buf[:runtime.Stack(buf, true)])
-	n := strings.Count(stacks, "edge.(*Proxy).serveLate")
-	if n > 0 {
-		i := strings.Index(stacks, "edge.(*Proxy).serveLate")
-		t.Logf("%s", stacks[max(0, i-1500):min(len(stacks), i+300)])
-	}
-	require.Zero(t, n, "a per-connection server outlived the proxy")
-}
-
-func TestLifecycle_CutWaitsForADatagramHandler(t *testing.T) {
-	origin := udpEchoOrigin(t)
-	p := testProxy(t)
-	entered := make(chan struct{}, 1)
-	var finished atomic.Bool
-	p.MustAdd[UDP](origin.Addr().String(), func(c *DatagramCtx) error {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		time.Sleep(300 * time.Millisecond)
-		finished.Store(true)
-		return nil
-	})
-	addr := startQUICRedirected(t, p, origin)
-	client, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(addr))
-	require.NoError(t, err)
-	defer client.Close()
-	_, err = client.Write([]byte("x"))
-	require.NoError(t, err)
-	<-entered
-	start := time.Now()
-	require.NoError(t, p.Close())
-	t.Logf("Close returned after %v, handler finished before: %v", time.Since(start), finished.Load())
-	if !finished.Load() {
-		t.Errorf("the cut returned while a datagram handler it did not wait for still ran")
-	}
-}
-
-func TestLifecycle_CutSkipsARawQUICHandlerSessionCloseEnded(t *testing.T) {
+func TestClose_SkipsARawQUICHandlerSessionCloseEnded(t *testing.T) {
 	originCA, err := GenerateCA()
 	require.NoError(t, err)
 	origin, _ := rawQUICOrigin(t, originCA, h3Authority)
@@ -3819,14 +3209,14 @@ func TestServer_FirstRequestBodyOutlivesTheReadHeaderTimeout(t *testing.T) {
 }
 
 func TestServer_IdleFrontConnectionGetsItsNormalEnd(t *testing.T) {
-	for _, how := range []string{"drain", "cut"} {
+	for _, how := range []string{"Shutdown", "Proxy.Close"} {
 		t.Run(how, func(t *testing.T) {
 			p := testProxy(t)
 			c, err := net.Dial("tcp", startProxy(t, p))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = c.Close() })
 			time.Sleep(100 * time.Millisecond)
-			if how == "drain" {
+			if how == "Shutdown" {
 				go func() { _ = p.Shutdown(context.Background()) }()
 				time.Sleep(3 * time.Second)
 			} else {
@@ -3839,27 +3229,6 @@ func TestServer_IdleFrontConnectionGetsItsNormalEnd(t *testing.T) {
 	}
 }
 
-func TestServer_HijackedFrontStaysRegisteredUntilItsOwnerRegisters(t *testing.T) {
-	p, err := New()
-	require.NoError(t, err)
-	s := p.srv
-	count := func(g *gauge) int64 {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		return g.n
-	}
-	c, peer := net.Pipe()
-	defer peer.Close()
-	defer c.Close()
-	require.True(t, s.addFront(c))
-	s.trackFront(c, http.StateHijacked)
-	require.EqualValues(t, 1, count(&s.frontsLive), "the hijack took the socket off the fronts before its owner registered")
-	require.True(t, s.takeFront(c, c))
-	require.EqualValues(t, 0, count(&s.frontsLive))
-	require.EqualValues(t, 1, count(&s.tracked))
-	s.untrack(c)
-}
-
 func TestServer_ReadHeaderTimeoutFailsATLSFrontConnection(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
@@ -3870,149 +3239,6 @@ func TestServer_ReadHeaderTimeoutFailsATLSFrontConnection(t *testing.T) {
 	_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\n")
 	require.NoError(t, err)
 	require.Equal(t, "RST", peerEnd(conn, 3*time.Second), "the read header timeout is a failed end, with no close_notify")
-}
-
-func TestShutdown_ServesTheFirstRequestOfAFrontConnectionThatReachedItsServerDuringTheDrain(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca, WithReadHeaderTimeout(6*time.Second))
-	p.MustAdd("allowed.test/", okHandler)
-	addr, pool := startProxyTLS(t, p, ca)
-	raw, err := net.Dial("tcp", addr)
-	require.NoError(t, err)
-	defer raw.Close()
-	conn := tls.Client(raw, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12})
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-	}()
-	// The handshake ends T/2 after the start, and the first request begins 0.7T after it,
-	// past T after the start and within T of reaching the server.
-	time.Sleep(alertWriteTimeout / 2)
-	require.NoError(t, conn.Handshake())
-	time.Sleep(alertWriteTimeout * 7 / 10)
-	_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-	require.NoError(t, err)
-	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-}
-
-func TestShutdown_ServesAFrontRequestWhoseHeaderEndsPastTAfterItsHandshake(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca, WithReadHeaderTimeout(6*time.Second))
-	p.MustAdd("allowed.test/", okHandler)
-	addr, pool := startProxyTLS(t, p, ca)
-	raw, err := net.Dial("tcp", addr)
-	require.NoError(t, err)
-	defer raw.Close()
-	conn := tls.Client(raw, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12})
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-	}()
-	time.Sleep(alertWriteTimeout / 2)
-	require.NoError(t, conn.Handshake())
-	// The request begins 0.8T after the handshake and its header ends 1.2T after it.
-	time.Sleep(alertWriteTimeout * 8 / 10)
-	_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\n")
-	require.NoError(t, err)
-	time.Sleep(alertWriteTimeout * 4 / 10)
-	_, err = io.WriteString(conn, "Host: allowed.test\r\n\r\n")
-	require.NoError(t, err)
-	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err, "the request began within T of the handshake")
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-}
-
-func TestShutdown_ReadHeaderTimeoutBeforeTheEndOfTheDrainFailsAFrontConnection(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca, WithReadHeaderTimeout(time.Second))
-	p.MustAdd("allowed.test/", okHandler)
-	addr, pool := startProxyTLS(t, p, ca)
-	raw, err := net.Dial("tcp", addr)
-	require.NoError(t, err)
-	defer raw.Close()
-	conn := tls.Client(raw, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12})
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-	}()
-	time.Sleep(400 * time.Millisecond)
-	require.NoError(t, conn.Handshake())
-	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
-	_, rerr := conn.Read(make([]byte, 1))
-	require.ErrorIs(t, rerr, syscall.ECONNRESET, "the read header timeout came first, a failed end")
-}
-
-// plainFrontRequestStraddlingTheDrain sends first 0.3T after the start of a drain and rest T
-// later, and requires the response of the request they make.
-func plainFrontRequestStraddlingTheDrain(t *testing.T, first, rest string) {
-	p := testProxy(t, WithReadHeaderTimeout(6*time.Second))
-	p.MustAdd("allowed.test/", okHandler)
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-	}()
-	// The request begins 0.3T after the start and goes on 1.3T after it.
-	time.Sleep(alertWriteTimeout * 3 / 10)
-	_, err = io.WriteString(conn, first)
-	require.NoError(t, err)
-	time.Sleep(alertWriteTimeout)
-	_, _ = io.WriteString(conn, rest)
-	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err, "the request began within T of the start")
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-}
-
-func TestShutdown_ServesAPlainFrontRequestWhoseFirstByteCameWithinT(t *testing.T) {
-	t.Run("HTTP/1.1 request line", func(t *testing.T) {
-		plainFrontRequestStraddlingTheDrain(t, "G", "ET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-	})
-	t.Run("first byte of the HTTP/2 preface", func(t *testing.T) {
-		plainFrontRequestStraddlingTheDrain(t, "P", "OST http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 0\r\n\r\n")
-	})
-}
-
-func TestShutdown_FirstByteBeforeTheDrainKeepsTheBoundOfItsHeader(t *testing.T) {
-	p := testProxy(t, WithReadHeaderTimeout(6*time.Second))
-	p.MustAdd("allowed.test/", okHandler)
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	time.Sleep(100 * time.Millisecond)
-	// The first byte of the HTTP/2 preface arrives before the start, the rest 1.3T after it.
-	_, err = io.WriteString(conn, "P")
-	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-	}()
-	time.Sleep(alertWriteTimeout * 13 / 10)
-	_, err = io.WriteString(conn, "OST http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 0\r\n\r\n")
-	require.NoError(t, err)
-	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err, "the request began before the start of the drain")
-	require.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
 // delayedWrites delays every write from the from-th one until the time until.
@@ -4031,101 +3257,6 @@ func (c *delayedWrites) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-func TestShutdown_TLSFrontConnectionGetsItsTOnceItsHandshakeEnded(t *testing.T) {
-	cases := []struct {
-		name  string
-		delay time.Duration
-		from  int
-	}{
-		{name: "ClientHello after T", delay: alertWriteTimeout * 13 / 10, from: 1},
-		{name: "Finished after T", delay: alertWriteTimeout * 13 / 10, from: 2},
-		{name: "handshake within T", delay: alertWriteTimeout / 2, from: 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ca, err := GenerateCA()
-			require.NoError(t, err)
-			p := testProxyWithCA(t, ca, WithReadHeaderTimeout(6*time.Second))
-			p.MustAdd("allowed.test/", okHandler)
-			addr, pool := startProxyTLS(t, p, ca)
-			raw, err := net.Dial("tcp", addr)
-			require.NoError(t, err)
-			defer raw.Close()
-			time.Sleep(50 * time.Millisecond)
-			start := time.Now().Add(100 * time.Millisecond)
-			dw := &delayedWrites{Conn: raw, from: tc.from, until: start.Add(tc.delay)}
-			conn := tls.Client(dw, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}})
-			hs := make(chan error, 1)
-			go func() { hs <- conn.Handshake() }()
-			time.Sleep(time.Until(start))
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-				defer cancel()
-				_ = p.Shutdown(ctx)
-			}()
-			require.NoError(t, <-hs)
-			_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-			require.NoError(t, err)
-			_ = raw.SetReadDeadline(time.Now().Add(4 * time.Second))
-			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-			require.NoError(t, err, "the connection reached its server %v after the start", time.Since(start))
-			require.Equal(t, http.StatusOK, resp.StatusCode)
-		})
-	}
-}
-
-func TestShutdown_PartialPrefaceOfAnH2FrontConnectionGetsItsGOAWAY(t *testing.T) {
-	for _, reachedAfter := range []bool{false, true} {
-		t.Run("reached after the start "+strconv.FormatBool(reachedAfter), func(t *testing.T) {
-			ca, err := GenerateCA()
-			require.NoError(t, err)
-			p := testProxyWithCA(t, ca, WithReadHeaderTimeout(6*time.Second))
-			p.MustAdd("allowed.test/", okHandler)
-			addr, pool := startProxyTLS(t, p, ca)
-			cfg := &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13, NextProtos: []string{"h2"}}
-			shutdown := func() {
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-					defer cancel()
-					_ = p.Shutdown(ctx)
-				}()
-			}
-			raw, err := net.Dial("tcp", addr)
-			require.NoError(t, err)
-			defer raw.Close()
-			if reachedAfter {
-				time.Sleep(50 * time.Millisecond)
-				shutdown()
-				time.Sleep(300 * time.Millisecond)
-			}
-			conn := tls.Client(raw, cfg)
-			require.NoError(t, conn.Handshake())
-			require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
-			// Over TLS, ALPN gave h2, so a preface begins no request.
-			_, err = io.WriteString(conn, h2Preface[:16])
-			require.NoError(t, err)
-			if !reachedAfter {
-				time.Sleep(100 * time.Millisecond)
-				shutdown()
-			}
-			start := time.Now()
-			_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
-			fr := http2.NewFramer(io.Discard, conn)
-			f, err := fr.ReadFrame()
-			require.NoError(t, err)
-			require.IsType(t, &http2.SettingsFrame{}, f)
-			f, err = fr.ReadFrame()
-			require.NoError(t, err)
-			goAway, ok := f.(*http2.GoAwayFrame)
-			require.True(t, ok, "%T", f)
-			require.Equal(t, http2.ErrCodeNo, goAway.ErrCode)
-			_, err = fr.ReadFrame()
-			require.ErrorIs(t, err, io.EOF, "the normal end follows the GOAWAY")
-			require.Less(t, time.Since(start), 3*alertWriteTimeout)
-		})
-	}
-}
-
 func TestShutdown_EndsAStalledTLSHandshakeAtTWithNoReadHeaderTimeout(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
@@ -4141,64 +3272,10 @@ func TestShutdown_EndsAStalledTLSHandshakeAtTWithNoReadHeaderTimeout(t *testing.
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	require.NoError(t, p.Shutdown(ctx))
-	// The drain ends it T after the start, and its normal end waits up to T for the FIN of a
+	// The shutdown ends it at its start, and its normal end waits up to flushTimeout for the FIN of a
 	// client that reads nothing.
-	require.Less(t, time.Since(start), 2*alertWriteTimeout+500*time.Millisecond)
-	require.Equal(t, "FIN", peerEnd(raw, time.Second), "the drain gives a connection with no request its normal end")
-}
-
-// partialH2Front returns a TLS front connection that negotiated h2 and sent part of its preface.
-func partialH2Front(t *testing.T, addr string, pool *x509.CertPool) *tls.Conn {
-	t.Helper()
-	conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13, NextProtos: []string{"h2"}})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-	require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
-	_, err = io.WriteString(conn, h2Preface[:16])
-	require.NoError(t, err)
-	return conn
-}
-
-func TestShutdown_DrainedEndOfAFrontConnectionStaysRegistered(t *testing.T) {
-	for _, how := range []string{"Shutdown", "a cut during the drain"} {
-		t.Run(how, func(t *testing.T) {
-			ca, err := GenerateCA()
-			require.NoError(t, err)
-			p := testProxyWithCA(t, ca, WithReadHeaderTimeout(6*time.Second))
-			p.MustAdd("allowed.test/", okHandler)
-			addr, pool := startProxyTLS(t, p, ca)
-			conn := partialH2Front(t, addr, pool)
-			time.Sleep(100 * time.Millisecond)
-			start := time.Now()
-			shut := make(chan error, 1)
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-				defer cancel()
-				shut <- p.Shutdown(ctx)
-			}()
-			_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
-			fr := http2.NewFramer(io.Discard, conn)
-			_, err = fr.ReadFrame()
-			require.NoError(t, err)
-			f, err := fr.ReadFrame()
-			require.NoError(t, err)
-			require.IsType(t, &http2.GoAwayFrame{}, f)
-			// It reached its server before the start, so its GOAWAY goes out at the start.
-			require.Less(t, time.Since(start), alertWriteTimeout/2)
-			if how == "Shutdown" {
-				require.NoError(t, <-shut)
-			} else {
-				closing := time.Now()
-				require.NoError(t, p.Close())
-				// The front stage waits for the end the drain started within its T, I4.
-				require.Less(t, time.Since(closing), alertWriteTimeout+500*time.Millisecond)
-			}
-			// Shutdown and the cut return once the end they waited for wrote its last byte.
-			_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-			_, err = fr.ReadFrame()
-			require.ErrorIs(t, err, io.EOF)
-		})
-	}
+	require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond)
+	require.Equal(t, "FIN", peerEnd(raw, time.Second), "the shutdown gives a connection with no request its normal end")
 }
 
 func TestShutdown_TLSFrontConnectionRecordedAfterTheStartWithNoReadHeaderTimeout(t *testing.T) {
@@ -4228,7 +3305,7 @@ func TestShutdown_TLSFrontConnectionRecordedAfterTheStartWithNoReadHeaderTimeout
 	defer raw.Close()
 	<-accepted
 	go func() {
-		for !p.srv.closing.Load() {
+		for !p.srv.stopping.Load() {
 			time.Sleep(time.Millisecond)
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -4238,7 +3315,7 @@ func TestShutdown_TLSFrontConnectionRecordedAfterTheStartWithNoReadHeaderTimeout
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	require.NoError(t, p.Shutdown(ctx))
-	require.Less(t, time.Since(start), 2*alertWriteTimeout+500*time.Millisecond)
+	require.Less(t, time.Since(start), 2*flushTimeout+500*time.Millisecond)
 }
 
 // handshakeInReadConn is a caller's TLS connection with no HandshakeContext, which runs its
@@ -4264,7 +3341,7 @@ func (l handshakeInReadListener) Accept() (net.Conn, error) {
 	return handshakeInReadConn{Conn: tc, tc: tc}, nil
 }
 
-func TestShutdown_DrainHoldsNoLockOnAHandshakeInItsFirstRead(t *testing.T) {
+func TestShutdown_HoldsNoLockOnAHandshakeInItsFirstRead(t *testing.T) {
 	ca, err := GenerateCA()
 	require.NoError(t, err)
 	p := testProxyWithCA(t, ca, WithReadHeaderTimeout(0))
@@ -4297,56 +3374,17 @@ func TestShutdown_DrainHoldsNoLockOnAHandshakeInItsFirstRead(t *testing.T) {
 	select {
 	case <-locked:
 	case <-time.After(time.Second):
-		t.Fatal("the drain kept the server lock while a handshake runs")
+		t.Fatal("the shutdown kept the server lock while a handshake runs")
 	}
 	select {
 	case err := <-shut:
 		require.NoError(t, err)
-	case <-time.After(3 * alertWriteTimeout):
+	case <-time.After(3 * flushTimeout):
 		t.Fatal("Shutdown did not return")
 	}
 }
 
-func TestShutdown_H2FrontConnectionThatReachedItsServerAfterTheStartKeepsItsT(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca)
-	p.MustAdd("allowed.test/", okHandler)
-	cert, err := ca.Leaf("127.0.0.1")
-	require.NoError(t, err)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	// The listener closes slowly, so endWaiting runs after the connection reached its server.
-	go func() { _ = p.ServeTLS(slowCloseListener{ln}, *cert) }()
-	t.Cleanup(func() { _ = p.Close() })
-	raw, err := net.Dial("tcp", ln.Addr().String())
-	require.NoError(t, err)
-	defer raw.Close()
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-	}()
-	for !p.srv.closing.Load() {
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(50 * time.Millisecond)
-	conn := tls.Client(raw, &tls.Config{RootCAs: ca.CertPool(), ServerName: "127.0.0.1", NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
-	require.NoError(t, conn.Handshake())
-	require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
-	reached := time.Now()
-	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
-	fr := http2.NewFramer(io.Discard, conn)
-	_, err = fr.ReadFrame()
-	require.NoError(t, err)
-	f, err := fr.ReadFrame()
-	require.NoError(t, err)
-	require.IsType(t, &http2.GoAwayFrame{}, f)
-	require.Greater(t, time.Since(reached), alertWriteTimeout*8/10, "the GOAWAY came before T after it reached its server")
-}
-
-func TestClose_EndsAFrontConnectionItsWakeDoesNotReach(t *testing.T) {
+func TestClose_EndsAFrontConnectionThatIgnoresItsDeadlines(t *testing.T) {
 	p := testProxy(t, WithReadHeaderTimeout(0))
 	p.MustAdd("allowed.test/", okHandler)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -4366,50 +3404,13 @@ func TestClose_EndsAFrontConnectionItsWakeDoesNotReach(t *testing.T) {
 	go func() { _ = p.Close(); close(closed) }()
 	select {
 	case <-closed:
-	case <-time.After(3 * alertWriteTimeout):
+	case <-time.After(3 * flushTimeout):
 		t.Fatal("Close did not return")
 	}
-	assert.Less(t, time.Since(start), alertWriteTimeout+500*time.Millisecond)
+	assert.Less(t, time.Since(start), flushTimeout+500*time.Millisecond)
 }
 
-func TestClose_FrontConnectionDecidedDuringTheUnitsStageEndsWithTheCut(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	p := testProxyWithCA(t, ca)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	started := make(chan struct{}, 1)
-	p.MustAdd("allowed.test/", blockingHandler(started, release))
-	addr, pool := startProxyTLS(t, p, ca)
-	busy, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", NextProtos: []string{"http/1.1"}})
-	require.NoError(t, err)
-	defer busy.Close()
-	_, err = io.WriteString(busy, "GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-	require.NoError(t, err)
-	<-started
-	conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13, NextProtos: []string{"h2"}})
-	require.NoError(t, err)
-	defer conn.Close()
-
-	closed := make(chan struct{})
-	go func() { _ = p.Close(); close(closed) }()
-	for !p.srv.cutting() {
-		time.Sleep(time.Millisecond)
-	}
-	// The blocked handler keeps the units stage running while the connection shows itself HTTP/2.
-	time.Sleep(50 * time.Millisecond)
-	_, err = io.WriteString(conn, h2Preface)
-	require.NoError(t, err)
-	require.NoError(t, http2.NewFramer(conn, nil).WriteSettings())
-
-	_ = conn.SetReadDeadline(time.Now().Add(3 * alertWriteTimeout))
-	f, err := http2.NewFramer(io.Discard, conn).ReadFrame()
-	require.ErrorIs(t, err, io.EOF, "the connection was served after the start of the cut: %v", f)
-	assert.NotZero(t, p.srv.frontStageBy.Load(), "the connection ended before the front stage")
-	<-closed
-}
-
-func TestShutdown_SecondCallKeepsTheDrainOfTheFirst(t *testing.T) {
+func TestShutdown_SecondCallJoinsTheFirst(t *testing.T) {
 	p := testProxy(t)
 	p.MustAdd("allowed.test/", okHandler)
 	c, err := net.Dial("tcp", startProxy(t, p))
@@ -4423,17 +3424,17 @@ func TestShutdown_SecondCallKeepsTheDrainOfTheFirst(t *testing.T) {
 		_ = p.Shutdown(ctx)
 	}
 	go shutdown()
-	time.Sleep(alertWriteTimeout * 8 / 10)
+	time.Sleep(flushTimeout * 8 / 10)
 	go shutdown()
-	_ = c.SetReadDeadline(time.Now().Add(4 * alertWriteTimeout))
+	_ = c.SetReadDeadline(time.Now().Add(4 * flushTimeout))
 	_, err = c.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
-	assert.Less(t, time.Since(start), alertWriteTimeout+300*time.Millisecond)
+	assert.Less(t, time.Since(start), flushTimeout+300*time.Millisecond)
 }
 
-func TestClose_FrontConnectionHandedOverBeforeItsSessionEndsOnce(t *testing.T) {
-	for _, proto := range []string{"http/1.1", "h2"} {
-		t.Run(proto, func(t *testing.T) {
+func TestClose_ClosesAFrontConnectionThatHasNoSessionYet(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%t", secure), func(t *testing.T) {
 			ca, err := GenerateCA()
 			require.NoError(t, err)
 			p := testProxyWithCA(t, ca)
@@ -4442,109 +3443,51 @@ func TestClose_FrontConnectionHandedOverBeforeItsSessionEndsOnce(t *testing.T) {
 				served.Add(1)
 				return okHandler(c)
 			})
-			// The server has the connection and has not recorded its session when the front
-			// stage begins, and records it once the end that stage gave the connection returned.
-			srv := p.srv.h1
-			if proto == "h2" {
-				srv = p.srv.h2
-			}
+			srv := p.srv.front
 			connContext := srv.ConnContext
-			entered := make(chan struct{})
-			var once sync.Once
+			entered, release := make(chan struct{}), make(chan struct{})
 			srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
-				once.Do(func() {
-					close(entered)
-					for p.srv.frontStageBy.Load() == 0 {
-						time.Sleep(time.Millisecond)
-					}
-					time.Sleep(alertWriteTimeout + 500*time.Millisecond)
-				})
+				close(entered)
+				<-release
 				return connContext(ctx, c)
 			}
-			addr, pool := startProxyTLS(t, p, ca)
-			conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", NextProtos: []string{proto}})
-			require.NoError(t, err)
-			defer conn.Close()
-			if proto == "h2" {
-				_, err = io.WriteString(conn, h2Preface)
+			var conn net.Conn
+			if secure {
+				addr, pool := startProxyTLS(t, p, ca)
+				raw, err := net.Dial("tcp", addr)
 				require.NoError(t, err)
-				require.NoError(t, http2.NewFramer(conn, nil).WriteSettings())
+				conn = tls.Client(raw, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"})
 			} else {
-				_, err = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+				conn, err = net.Dial("tcp", startProxy(t, p))
 				require.NoError(t, err)
 			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * flushTimeout))
+			type answer struct {
+				err error
+				b   []byte
+			}
+			answered := make(chan answer, 1)
+			go func() {
+				_, _ = io.WriteString(conn, "GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+				b, err := io.ReadAll(conn)
+				answered <- answer{err: err, b: b}
+			}()
 			<-entered
 
+			time.AfterFunc(closeTimeout, func() { close(release) })
 			require.NoError(t, p.Close())
-			p.srv.mu.Lock()
-			fronts, frontSess, sessions := len(p.srv.fronts), len(p.srv.frontSess), len(p.srv.sessions)
-			p.srv.mu.Unlock()
-			assert.Zero(t, fronts)
-			assert.Zero(t, frontSess)
-			assert.Zero(t, sessions)
-			_ = conn.SetReadDeadline(time.Now().Add(3 * alertWriteTimeout))
-			b, err := io.ReadAll(conn)
-			assert.NoError(t, err, "the end is a close_notify")
-			assert.Empty(t, b, "the connection was served after the start of the cut")
+			got := <-answered
+			assert.NotErrorIs(t, got.err, os.ErrDeadlineExceeded)
+			assert.Empty(t, got.b, "the connection was served after Close")
 			assert.Zero(t, served.Load())
+			assert.Eventually(t, func() bool {
+				p.srv.mu.Lock()
+				defer p.srv.mu.Unlock()
+				return len(p.srv.sessions)+len(p.srv.conns) == 0
+			}, flushTimeout, time.Millisecond)
 		})
 	}
-}
-
-func TestClose_LeavesNoFrontConnectionOfAHandlerIgnoringItsCancel(t *testing.T) {
-	p := testProxy(t)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	started := make(chan struct{}, 1)
-	p.MustAdd("allowed.test/", blockingHandler(started, release))
-	c, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer c.Close()
-	_, err = io.WriteString(c, "GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-	require.NoError(t, err)
-	<-started
-
-	require.NoError(t, p.Close())
-	p.srv.mu.Lock()
-	fronts := len(p.srv.fronts)
-	p.srv.mu.Unlock()
-	assert.Zero(t, fronts)
-}
-
-func TestClose_WaitsForTheDrainedEndOfAFrontConnection(t *testing.T) {
-	p := testProxy(t)
-	p.MustAdd("allowed.test/", okHandler)
-	c, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer c.Close()
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = p.Shutdown(ctx)
-	}()
-	_ = c.SetReadDeadline(time.Now().Add(3 * alertWriteTimeout))
-	_, err = io.Copy(io.Discard, c)
-	require.NoError(t, err, "the FIN of the drain")
-	fin := time.Now()
-	time.Sleep(100 * time.Millisecond)
-	closing := time.Now()
-	closed := make(chan struct{})
-	go func() { _ = p.Close(); close(closed) }()
-	// The end the drain began reads and discards until its deadline, T after its FIN, so what
-	// the client still sends draws no reset.
-	time.Sleep(50 * time.Millisecond)
-	_, err = c.Write([]byte("x"))
-	require.NoError(t, err)
-	time.Sleep(50 * time.Millisecond)
-	_, err = c.Write([]byte("y"))
-	require.NoError(t, err)
-	_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	_, err = c.Read(make([]byte, 1))
-	require.ErrorIs(t, err, io.EOF)
-	<-closed
-	assert.Greater(t, time.Since(fin), alertWriteTimeout*8/10)
-	assert.Less(t, time.Since(closing), alertWriteTimeout+500*time.Millisecond)
 }
 
 // noDeadlineListener accepts connections that ignore their read deadlines.

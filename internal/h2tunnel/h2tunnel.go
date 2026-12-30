@@ -128,9 +128,11 @@ type Conn struct {
 	wroteCh  chan error
 	done     chan struct{}
 	ended    chan struct{}
-	// readEnded is closed once readFrames returned, and readBy bounds the read past the end in
+	// readEnded is closed once readFrames returned.
+	readEnded chan struct{}
+	// closeNow is closed once a close waits for the peer no more, and closeBy bounds the end in
 	// nanoseconds since the epoch, zero for closeTimeout.
-	readEnded    chan struct{}
+	closeNow     chan struct{}
 	settingsSeen chan struct{}
 	keepTimer    *time.Timer
 	// ready lists the streams with a write pending, served round robin from rr.
@@ -142,7 +144,7 @@ type Conn struct {
 	encBuf bytes.Buffer
 
 	recv      inflow
-	readBy    atomic.Int64
+	closeBy   atomic.Int64
 	keepAlive time.Duration
 
 	sendWindow    int64
@@ -153,6 +155,7 @@ type Conn struct {
 	queuedControl int
 	maxFrameSize  uint32
 	nextID        uint32
+	closeNowOnce  sync.Once
 
 	canOpen         atomic.Bool
 	writing         bool
@@ -293,6 +296,7 @@ func Client(nc net.Conn, keepAlive time.Duration) (*Conn, error) {
 		done:          make(chan struct{}),
 		ended:         make(chan struct{}),
 		readEnded:     make(chan struct{}),
+		closeNow:      make(chan struct{}),
 		settingsSeen:  make(chan struct{}),
 		keepAlive:     keepAlive,
 		sendWindow:    defaultWindow,
@@ -1189,7 +1193,7 @@ func (c *Conn) shutdown(err error, goAway bool, code http2.ErrCode) {
 	}
 	close(c.done)
 	// A write stuck on the socket returns at the deadline, and the write goroutine with it.
-	_ = c.nc.SetWriteDeadline(time.Now().Add(closeTimeout))
+	_ = c.nc.SetWriteDeadline(c.endDeadline())
 	// A write that failed left a frame cut short, which only the failed end of the transport
 	// may follow.
 	wrote := true
@@ -1206,21 +1210,20 @@ func (c *Conn) shutdown(err error, goAway bool, code http2.ErrCode) {
 		}
 		wrote = c.fr.WriteGoAway(0, code, nil) == nil
 		if wrote {
-			_ = c.nc.SetWriteDeadline(time.Now().Add(closeTimeout))
+			_ = c.nc.SetWriteDeadline(c.endDeadline())
 			_, err := c.nc.Write(c.out.Bytes())
 			wrote = err == nil
 		}
 	}
 	if goAway && wrote {
 		// The normal end of the transport: its half-close, then what the peer still sends read
-		// until its end, within closeTimeout.
+		// until its end, within closeTimeout and unless CloseNow is called.
 		if cw, ok := c.nc.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
-			by := time.Now().Add(closeTimeout)
-			if n := c.readBy.Load(); n != 0 && n < by.UnixNano() {
-				by = time.Unix(0, n)
+			_ = c.nc.SetReadDeadline(c.endDeadline())
+			select {
+			case <-c.readEnded:
+			case <-c.closeNow:
 			}
-			_ = c.nc.SetReadDeadline(by)
-			<-c.readEnded
 		}
 		_ = c.nc.Close()
 	} else {
@@ -1228,6 +1231,14 @@ func (c *Conn) shutdown(err error, goAway bool, code http2.ErrCode) {
 		abortConn(c.nc)
 	}
 	close(c.ended)
+}
+
+func (c *Conn) endDeadline() time.Time {
+	by := time.Now().Add(closeTimeout)
+	if n := c.closeBy.Load(); n != 0 && n < by.UnixNano() {
+		by = time.Unix(0, n)
+	}
+	return by
 }
 
 // abortConn ends nc so its peer reads a failure: a reset socket, and no close_notify under TLS.
@@ -1273,11 +1284,18 @@ func (c *Conn) Close() error {
 	return nil
 }
 
-// CloseBy is Close, the read of what the peer still sends after the GOAWAY ending by deadline,
-// shared with what the caller ended before.
+// CloseBy is Close, the GOAWAY and the read of what the peer still sends after it ending by
+// deadline, shared with what the caller ended before.
 func (c *Conn) CloseBy(deadline time.Time) error {
-	c.readBy.Store(deadline.UnixNano())
+	c.closeBy.Store(deadline.UnixNano())
 	return c.Close()
+}
+
+// CloseNow is CloseBy without the read of what the peer still sends: the socket is closed as
+// soon as the GOAWAY is written.
+func (c *Conn) CloseNow(deadline time.Time) error {
+	c.closeNowOnce.Do(func() { close(c.closeNow) })
+	return c.CloseBy(deadline)
 }
 
 // Open sends a CONNECT and returns the stream once the peer answered it, with the answer.

@@ -123,10 +123,10 @@ func (c *QUICCtx) Dial() (*quic.Conn, error) {
 // opens a new connection, closed when the handler returns.
 func (c *QUICCtx) DialTo(ctx context.Context, addr string) (*quic.Conn, error) {
 	if c.ctx.Err() != nil {
-		// A dial after the end of the session opens nothing, I1.
+		// A dial after the end of the session opens nothing.
 		return nil, net.ErrClosed
 	}
-	// The closer of the session cancels a dial in progress, whatever ctx, I1.
+	// The closer of the session cancels a dial in progress, whatever ctx.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -149,13 +149,10 @@ func (c *QUICCtx) DialTo(ctx context.Context, addr string) (*quic.Conn, error) {
 	return conn, nil
 }
 
-// keep records an origin leg, in *slot or among the extra legs when slot is nil, and ends it with
-// an error once the closer has run.
 func (c *QUICCtx) keep(conn *quic.Conn, slot **quic.Conn) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		// Off the lock, a close through a chained exit may wait.
 		go func() { _ = closeFailed(conn) }()
 		return net.ErrClosed
 	}
@@ -191,17 +188,14 @@ func (c *QUICCtx) dialQUIC(ctx context.Context, addr, serverName string) (*quic.
 	return conn, nil
 }
 
-// close releases the connections the handler opened, once the handler has returned.
 func (c *QUICCtx) close() {
 	if c.acceptCancel != nil {
 		c.acceptCancel()
 	}
-	c.endLegs(false, time.Now().Add(alertWriteTimeout))
+	c.endLegs(causeReturned, time.Now().Add(flushTimeout))
 }
 
-// endLegs ends every origin leg by deadline, with its failed end when failed, and refuses the
-// later ones.
-func (c *QUICCtx) endLegs(failed bool, deadline time.Time) {
+func (c *QUICCtx) endLegs(cs cause, deadline time.Time) {
 	c.mu.Lock()
 	c.closed = true
 	legs := c.extra
@@ -212,10 +206,10 @@ func (c *QUICCtx) endLegs(failed bool, deadline time.Time) {
 	var wg sync.WaitGroup
 	for _, conn := range legs {
 		code := noErrorCode(conn)
-		if failed {
+		if formOf(framed, cs) == formFailed {
 			code = failedCode(conn)
 		}
-		wg.Go(func() { _ = closeQUIC(conn, code, deadline) })
+		wg.Go(func() { _ = closeQUIC(conn, code, cs, deadline) })
 	}
 	wg.Wait()
 }
@@ -271,8 +265,6 @@ func (c *QUICCtx) startAccept() {
 	}()
 }
 
-// recordEnd keeps the first error that ended the connection, for [QUICCtx.Accept] to return
-// once the channel is closed.
 func (c *QUICCtx) recordEnd(err error) {
 	c.endOnce.Do(func() { c.endErr = err })
 }
@@ -430,7 +422,7 @@ func (s *QUICStream) Relay() error {
 	}
 	dstW, dstR, err := s.Open()
 	if err != nil {
-		// The stream is a message in flight, which gets its failed end, I2.
+		// The stream is a message in flight, which gets its failed end.
 		if w, ok := s.srcW.(interface{ CancelWrite(quic.StreamErrorCode) }); ok {
 			w.CancelWrite(s.fail)
 		}
@@ -460,9 +452,6 @@ func (s *QUICStream) Relay() error {
 	return errors.Join(filterCopyErr(upErr), filterCopyErr(downErr))
 }
 
-// endStreamCopy passes the end of a copy between two QUIC streams on. A reset or a
-// STOP_SENDING crosses with its code, the end of src with a FIN, and any other failure, the end
-// of a connection included, resets dst and stops src with fail.
 func endStreamCopy(src io.Reader, dst io.WriteCloser, err error, fail quic.StreamErrorCode) {
 	if err == nil || errors.Is(err, io.EOF) {
 		_ = dst.Close()
@@ -491,13 +480,8 @@ func endStreamCopy(src io.Reader, dst io.WriteCloser, err error, fail quic.Strea
 	}
 }
 
-// closePeer closes to with the application error that ended the peer connection, and with its
-// failed end after a transport error, or after an idle timeout with a stream in flight. It
-// closes once the relays of streams ended, within T, the bytes they already read written to
-// to first, I2. A normal end of to, a connection the proxy accepted, waits for its peer as
-// closeAcceptedBy does.
 func closePeer(to *quic.Conn, err error, streams *atomic.Int64, accepted bool) {
-	deadline := time.Now().Add(alertWriteTimeout)
+	deadline := time.Now().Add(flushTimeout)
 	inFlight := streams.Load() > 0
 	for streams.Load() > 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -506,15 +490,15 @@ func closePeer(to *quic.Conn, err error, streams *atomic.Int64, accepted bool) {
 		if accepted && appErr.ErrorCode == noErrorCode(to) {
 			waitPeerClose(to, deadline)
 		}
-		_ = closeQUIC(to, appErr.ErrorCode, deadline)
+		_ = closeQUIC(to, appErr.ErrorCode, causePeer, deadline)
 		return
 	}
 	if _, idle := errors.AsType[*quic.IdleTimeoutError](err); idle && !inFlight {
 		if accepted {
 			waitPeerClose(to, deadline)
 		}
-		_ = closeQUIC(to, noErrorCode(to), deadline)
+		_ = closeQUIC(to, noErrorCode(to), causePeer, deadline)
 		return
 	}
-	_ = closeQUIC(to, failedCode(to), deadline)
+	_ = closeQUIC(to, failedCode(to), causePeer, deadline)
 }
