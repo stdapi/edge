@@ -1113,13 +1113,16 @@ func TestTCP_StartTLSTerminatesAClientHelloAfterTheSniffTimeout(t *testing.T) {
 	p, err := New(WithCA(ca), WithSniffTimeout(200*time.Millisecond))
 	require.NoError(t, err)
 	res := make(chan error, 1)
+	started := make(chan struct{})
 	p.MustAdd[TCP]("svc.test:465", func(c *TCPCtx) error {
+		close(started)
 		serr := c.StartTLS()
 		res <- serr
 		return serr
 	})
 	conn := connectRaw(t, startProxy(t, p), "svc.test:465")
-	time.Sleep(400 * time.Millisecond)
+	// The handler starts once the sniff timeout has passed.
+	<-started
 	cli := tls.Client(conn, &tls.Config{InsecureSkipVerify: true, ServerName: "svc.test"})
 	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
 	require.NoError(t, cli.Handshake())

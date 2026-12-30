@@ -2433,13 +2433,16 @@ func TestTerminate_ClientHelloAfterTheSniffTimeoutFailsVisibly(t *testing.T) {
 	p, err := New(WithCA(ca), WithSniffTimeout(200*time.Millisecond))
 	require.NoError(t, err)
 	read := make(chan error, 1)
+	started := make(chan struct{})
 	p.MustAdd[TCP]("svc.test:443", func(c *TCPCtx) error {
+		close(started)
 		_, rerr := c.Client().Read(make([]byte, 1))
 		read <- rerr
 		return rerr
 	})
 	conn := connectRaw(t, startProxy(t, p), "svc.test:443")
-	time.Sleep(400 * time.Millisecond)
+	// The handler starts once the sniff timeout has passed.
+	<-started
 	// The record header of a ClientHello and the start of its handshake message.
 	_, err = conn.Write([]byte{0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00})
 	require.NoError(t, err)
@@ -2458,13 +2461,16 @@ func TestTerminate_SilentClientSpeaksPlaintextAfterTheSniffTimeout(t *testing.T)
 	p, err := New(WithCA(ca), WithSniffTimeout(200*time.Millisecond))
 	require.NoError(t, err)
 	got := make(chan string, 1)
+	started := make(chan struct{})
 	p.MustAdd[TCP]("svc.test:25", func(c *TCPCtx) error {
+		close(started)
 		line, rerr := bufio.NewReader(c.Client()).ReadString('\n')
 		got <- line
 		return rerr
 	})
 	conn := connectRaw(t, startProxy(t, p), "svc.test:25")
-	time.Sleep(400 * time.Millisecond)
+	// The handler starts once the sniff timeout has passed.
+	<-started
 	// A first byte of 0x16 that is no TLS record header.
 	_, err = conn.Write([]byte("\x16 EHLO client\n"))
 	require.NoError(t, err)

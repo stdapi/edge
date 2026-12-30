@@ -4487,7 +4487,7 @@ func TestConnectUDP_CleanEndOfTheFrontFailsOnlyTheInnerConnectionsInFlight(t *te
 }
 
 // eofHeld is a tunnel with an end that its QUIC client reads only at release, and with writes
-// past its half-close dropped. quic-go closes every connection of a transport after its socket
+// past its half-close or its end dropped. quic-go closes every connection of a transport after its socket
 // ends or fails a write, before the packets it already received.
 type eofHeld struct {
 	*capsuleClient
@@ -4504,7 +4504,8 @@ func (c *eofHeld) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if c.halfway.Load() {
 		return len(b), nil
 	}
-	return c.capsuleClient.WriteTo(b, addr)
+	_, _ = c.capsuleClient.WriteTo(b, addr)
+	return len(b), nil
 }
 
 func (c *eofHeld) ReadFrom(b []byte) (int, net.Addr, error) {

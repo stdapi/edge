@@ -473,9 +473,9 @@ const (
 )
 
 // chainedFront builds a front proxy chained through the proxy at back, admitting UDP to the
-// loopback, with HTTP/3 to the proxy bounded short enough for the fallback to be quick. A dial
-// to back over the transport it does not listen on is counted and refused, since another test
-// may listen on the port of the same number.
+// loopback. With onBoth, HTTP/3 to the proxy is bounded short enough for the fallback to be
+// quick. A dial to back over the transport it does not listen on is counted and refused, since
+// another test may listen on the port of the same number.
 func chainedFront(t *testing.T, ca *CA, back string, listens backListens) (*Proxy, *countingDialer) {
 	t.Helper()
 	dialer := new(countingDialer)
@@ -491,7 +491,9 @@ func chainedFront(t *testing.T, ca *CA, back string, listens backListens) (*Prox
 	frontTr := DefaultTransport()
 	frontTr.DialContext = dialer.dial
 	frontTr.RootCAs = poolOf(ca)
-	frontTr.TLSHandshakeTimeout = 300 * time.Millisecond
+	if listens == onBoth {
+		frontTr.TLSHandshakeTimeout = 300 * time.Millisecond
+	}
 	frontTr.Proxy = fixedProxy(back)
 	front, err := New(WithCA(ca), WithTransport(frontTr))
 	require.NoError(t, err)
@@ -1227,6 +1229,8 @@ func TestChain_HTTP3ConnectionGoingAwayIsLeft(t *testing.T) {
 	defer func() { _ = first.Close() }()
 	require.IsType(t, (*h3StreamConn)(nil), first)
 
+	// The proxy leaves a new handshake unanswered from here on.
+	up.t.TLSHandshakeTimeout = 300 * time.Millisecond
 	// Shutdown sends GOAWAY and waits for the first tunnel, which outlives the test.
 	go func() { _ = srv.Shutdown(context.Background()) }()
 	require.Eventually(t, func() bool {
@@ -1304,6 +1308,8 @@ func TestChain_CONNECTNotServedOverHTTP3AndHTTP2GoesOverHTTP11(t *testing.T) {
 	proxyAddr := versionedProxy(t, ca)
 	front, dialer := chainedFront(t, ca, "https://"+proxyAddr.String(), onBoth)
 	up := front.srv.fwd.up
+	// Every version answers here, so no fallback waits for this bound.
+	up.t.TLSHandshakeTimeout = 10 * time.Second
 	proxy := &url.URL{Scheme: "https", Host: proxyAddr.String()}
 
 	_, err = up.dial(t.Context(), "udp", "192.0.2.1:53", "https")
@@ -1375,13 +1381,14 @@ func TestChain_TunnelOverHTTP3IsAConnection(t *testing.T) {
 	origin, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = origin.Close() })
+	interrupted := make(chan struct{})
 	go func() {
 		c, aerr := origin.Accept()
 		if aerr != nil {
 			return
 		}
 		defer func() { _ = c.Close() }()
-		time.Sleep(200 * time.Millisecond)
+		<-interrupted
 		_, _ = io.WriteString(c, "banner")
 		got, _ := io.ReadAll(c)
 		_, _ = fmt.Fprintf(c, "got:%s", got)
@@ -1407,6 +1414,7 @@ func TestChain_TunnelOverHTTP3IsAConnection(t *testing.T) {
 	_, err = conn.Read(make([]byte, 16))
 	require.True(t, errors.Is(err, os.ErrDeadlineExceeded), "%v", err)
 	require.NoError(t, conn.SetReadDeadline(time.Time{}))
+	close(interrupted)
 	banner := make([]byte, 6)
 	_, err = io.ReadFull(conn, banner)
 	require.NoError(t, err)

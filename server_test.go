@@ -2169,35 +2169,37 @@ func TestClose_RefusesConnectionsFromItsStart(t *testing.T) {
 }
 
 func TestClose_WritesTheCloseNotifyBeforeClosingTheSocket(t *testing.T) {
-	p, ca := newTLSProxy(t)
-	ln := newPipeListener()
-	go func() { _ = p.Serve(ln) }()
-	t.Cleanup(func() { _ = p.Close() })
-	front, client := net.Pipe()
-	t.Cleanup(func() { _ = client.Close() })
-	ln.ch <- front
+	synctest.Test(t, func(t *testing.T) {
+		p, ca := newTLSProxy(t)
+		ln := newPipeListener()
+		go func() { _ = p.Serve(ln) }()
+		t.Cleanup(func() { _ = p.Close() })
+		front, client := net.Pipe()
+		t.Cleanup(func() { _ = client.Close() })
+		ln.ch <- front
 
-	br := bufio.NewReader(client)
-	_, err := io.WriteString(client, "CONNECT "+tlsName+":443 HTTP/1.1\r\nHost: "+tlsName+":443\r\n\r\n")
-	require.NoError(t, err)
-	resp, err := http.ReadResponse(br, nil)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	rec := &recordingConn{Conn: client}
-	tc := tls.Client(rec, &tls.Config{ServerName: tlsName, RootCAs: ca.CertPool(), MaxVersion: tls.VersionTLS12, MinVersion: tls.VersionTLS12})
-	_, err = io.WriteString(tc, "GET / HTTP/1.1\r\nHost: "+tlsName+"\r\n\r\n")
-	require.NoError(t, err)
-	tbr := bufio.NewReader(tc)
-	resp, err = http.ReadResponse(tbr, nil)
-	require.NoError(t, err)
-	_, _ = io.Copy(io.Discard, resp.Body)
-	waitForReturnedHandler(t, waitForSessions(t, p, 1)[0])
+		br := bufio.NewReader(client)
+		_, err := io.WriteString(client, "CONNECT "+tlsName+":443 HTTP/1.1\r\nHost: "+tlsName+":443\r\n\r\n")
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		rec := &recordingConn{Conn: client}
+		tc := tls.Client(rec, &tls.Config{ServerName: tlsName, RootCAs: ca.CertPool(), MaxVersion: tls.VersionTLS12, MinVersion: tls.VersionTLS12})
+		_, err = io.WriteString(tc, "GET / HTTP/1.1\r\nHost: "+tlsName+"\r\n\r\n")
+		require.NoError(t, err)
+		tbr := bufio.NewReader(tc)
+		resp, err = http.ReadResponse(tbr, nil)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		waitForReturnedHandler(t, waitForSessions(t, p, 1)[0])
 
-	go func() { _ = p.Close() }()
-	// The pipe has no buffer, so the close_notify waits for this read.
-	time.Sleep(closeTimeout / 2)
-	_, _ = io.ReadAll(tbr)
-	assert.Equal(t, byte(tlsAlert), rec.lastRecord(), "the socket closed before the close_notify")
+		go func() { _ = p.Close() }()
+		// The pipe has no buffer, so the close_notify waits for this read.
+		time.Sleep(closeTimeout / 2)
+		_, _ = io.ReadAll(tbr)
+		assert.Equal(t, byte(tlsAlert), rec.lastRecord(), "the socket closed before the close_notify")
+	})
 }
 
 func TestShutdown_ReturnsOnceCloseInterruptsIt(t *testing.T) {
@@ -2995,19 +2997,29 @@ func TestShutdown_WaitsForAConnectionAcceptedAtItsStart(t *testing.T) {
 func TestServe_ReadHeaderTimeoutCountsFromTheAccept(t *testing.T) {
 	p := testProxy(t, WithReadHeaderTimeout(500*time.Millisecond))
 	p.MustAdd("allowed.test/", okHandler)
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	time.Sleep(400 * time.Millisecond)
-	_, err = io.WriteString(conn, "G")
-	require.NoError(t, err)
-	time.Sleep(400 * time.Millisecond)
-	_, _ = io.WriteString(conn, "ET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err == nil {
-		assert.NotEqual(t, http.StatusOK, resp.StatusCode, "a request header of 800 ms was read under a read header timeout of 500 ms")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		conn, server := net.Pipe()
+		defer conn.Close()
+		ln := newPipeListener()
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			_ = p.Serve(ln)
+		}()
+		ln.ch <- server
+		time.Sleep(400 * time.Millisecond)
+		_, err := io.WriteString(conn, "G")
+		require.NoError(t, err)
+		time.Sleep(400 * time.Millisecond)
+		go func() { _, _ = io.WriteString(conn, "ET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n") }()
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err == nil {
+			assert.NotEqual(t, http.StatusOK, resp.StatusCode, "a request header of 800 ms was read under a read header timeout of 500 ms")
+		}
+		_ = conn.Close()
+		_ = p.Close()
+		<-served
+	})
 }
 
 func TestShutdown_DeadlineReportedWithADatagramFlow(t *testing.T) {

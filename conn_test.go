@@ -522,25 +522,27 @@ func TestTLSConn_LaterCloseReturnsAfterTheFirst(t *testing.T) {
 }
 
 func TestTLSConn_CloseAfterARecordCutShortResetsTheSocket(t *testing.T) {
-	ca, err := GenerateCA()
-	require.NoError(t, err)
-	leaf, err := ca.Leaf("pipe.test")
-	require.NoError(t, err)
-	a, b := tcpPair(t)
-	server := tlsServer(a, &tls.Config{Certificates: []tls.Certificate{*leaf}})
-	client := tls.Client(b, &tls.Config{ServerName: "pipe.test", RootCAs: ca.CertPool()})
-	handshake := make(chan error, 1)
-	go func() { handshake <- client.Handshake() }()
-	require.NoError(t, server.Handshake())
-	require.NoError(t, <-handshake)
-
-	// The client reads nothing, so the socket fills inside a record.
-	require.NoError(t, server.SetWriteDeadline(time.Now().Add(200*time.Millisecond)))
-	_, err = server.Write(make([]byte, 16<<20))
-	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-	require.True(t, server.socket.cut.Load(), "the record was cut short")
+	server, socket := cutTLS(t)
 	_ = server.Close()
-	assert.Equal(t, "RST", peerEnd(b, 3*time.Second))
+	assert.Equal(t, "RST", peerEnd(socket, 3*time.Second))
+}
+
+// cutTLS returns a TLS server of the proxy that a write deadline stopped inside a record, and
+// the socket of its client, which reads nothing. A deadline that passed before the socket was
+// full stops the write between two records, and another connection is tried.
+func cutTLS(t *testing.T) (*tlsConn, *net.TCPConn) {
+	t.Helper()
+	for range 10 {
+		server, _, socket := handshakenTLS(t, tls.VersionTLS13)
+		require.NoError(t, server.SetWriteDeadline(time.Now().Add(200*time.Millisecond)))
+		_, err := server.Write(make([]byte, 16<<20))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		if server.socket.cut.Load() {
+			return server, socket
+		}
+	}
+	t.Fatal("no record was cut short")
+	return nil, nil
 }
 
 // handshakenTLS returns a TLS server of the proxy and a client over a TCP pair, past a
@@ -663,12 +665,7 @@ func TestConn_AbortAfterFlushWaitsThroughTheFrontWrappers(t *testing.T) {
 }
 
 func TestConn_NormalEndAfterATLSRecordCutShortResetsTheSocket(t *testing.T) {
-	server, _, socket := handshakenTLS(t, tls.VersionTLS13)
-	// The client reads nothing, so the socket fills inside a record.
-	require.NoError(t, server.SetWriteDeadline(time.Now().Add(200*time.Millisecond)))
-	_, err := server.Write(make([]byte, 16<<20))
-	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-	require.True(t, server.socket.cut.Load(), "the record was cut short")
+	server, socket := cutTLS(t)
 	closeNormally(server)
 	assert.Equal(t, "RST", peerEnd(socket, 3*time.Second))
 }
@@ -762,10 +759,10 @@ func TestPeekConn_LateClientHelloAfterATimedOutRead(t *testing.T) {
 		return rerr
 	})
 	conn := connectRaw(t, startProxy(t, p), "svc.test:443")
-	time.Sleep(400 * time.Millisecond)
+	first := <-read
 	_, err = conn.Write([]byte{0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00})
 	require.NoError(t, err)
-	first, second := <-read, <-read
+	second := <-read
 	t.Logf("first read %v, second read %v", first, second)
 	if !errors.Is(second, errLateClientHello) {
 		t.Errorf("the late ClientHello reached the handler: %v", second)
@@ -783,7 +780,9 @@ func TestPeekConn_LateHelloShortRecordThenFIN(t *testing.T) {
 		err       error
 	}
 	res := make(chan result, 1)
+	started := make(chan struct{})
 	p.MustAdd[TCP]("svc.test:25", func(c *TCPCtx) error {
+		close(started)
 		buf := make([]byte, 64)
 		zero := 0
 		deadline := time.Now().Add(2 * time.Second)
@@ -801,7 +800,8 @@ func TestPeekConn_LateHelloShortRecordThenFIN(t *testing.T) {
 		return nil
 	})
 	conn := connectRaw(t, startProxy(t, p), "svc.test:25")
-	time.Sleep(300 * time.Millisecond)
+	// The handler starts once the sniff timeout has passed.
+	<-started
 	_, err = conn.Write([]byte{0x16, 0x03})
 	require.NoError(t, err)
 	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
