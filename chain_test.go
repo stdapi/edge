@@ -30,6 +30,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stdapi/edge/internal/h2tunnel"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -310,11 +311,11 @@ func TestChain_RefusedCONNECTReportsTheStatus(t *testing.T) {
 	tr.Proxy = fixedProxy("http://" + proxy)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	_, err := newUpstreamDialer(tr).dial(ctx, "tcp", "example.test:443", "https")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "407")
-	assert.Less(t, time.Since(start), time.Second)
+	assert.Less(t, time.Since(start), time.Second+pausetest.Since(start))
 }
 
 func TestChain_CONNECTResponseIsBounded(t *testing.T) {
@@ -472,9 +473,9 @@ const (
 )
 
 // chainedFront builds a front proxy chained through the proxy at back, admitting UDP to the
-// loopback, with HTTP/3 to the proxy bounded short enough for the fallback to be quick. A dial
-// to back over the transport it does not listen on is counted and refused, since another test
-// may listen on the port of the same number.
+// loopback. With onBoth, HTTP/3 to the proxy is bounded short enough for the fallback to be
+// quick. A dial to back over the transport it does not listen on is counted and refused, since
+// another test may listen on the port of the same number.
 func chainedFront(t *testing.T, ca *CA, back string, listens backListens) (*Proxy, *countingDialer) {
 	t.Helper()
 	dialer := new(countingDialer)
@@ -490,7 +491,9 @@ func chainedFront(t *testing.T, ca *CA, back string, listens backListens) (*Prox
 	frontTr := DefaultTransport()
 	frontTr.DialContext = dialer.dial
 	frontTr.RootCAs = poolOf(ca)
-	frontTr.TLSHandshakeTimeout = 300 * time.Millisecond
+	if listens == onBoth {
+		frontTr.TLSHandshakeTimeout = 300 * time.Millisecond
+	}
 	frontTr.Proxy = fixedProxy(back)
 	front, err := New(WithCA(ca), WithTransport(frontTr))
 	require.NoError(t, err)
@@ -889,6 +892,7 @@ type h2Proxies struct {
 	ca       *CA
 	settings []http2.Setting
 	closeOn  int
+	goAway   bool
 	dials    atomic.Int32
 	ended    chan struct{}
 }
@@ -933,6 +937,10 @@ func (p *h2Proxies) dial(_ context.Context, network, _ string) (net.Conn, error)
 					_ = tc.Close()
 					return
 				}
+				if first && p.goAway {
+					_ = fr.WriteGoAway(0, http2.ErrCodeNo, nil)
+					continue
+				}
 				buf.Reset()
 				_ = enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
 				_ = fr.WriteHeaders(http2.HeadersFrameParam{StreamID: mh.StreamID, BlockFragment: buf.Bytes(), EndHeaders: true})
@@ -970,6 +978,28 @@ func TestChain_StaleH2ConnectionIsRetried(t *testing.T) {
 	require.NoError(t, err, "the dial failed instead of opening a fresh connection")
 	defer func() { _ = second.close() }()
 	assert.EqualValues(t, 2, proxies.dials.Load())
+}
+
+func TestChain_H2ConnectionGoingAwayBeforeItsFirstTunnelIsRetried(t *testing.T) {
+	ca, err := GenerateCA()
+	require.NoError(t, err)
+	proxy, err := url.Parse("https://127.0.0.1:443")
+	require.NoError(t, err)
+
+	t.Run("CONNECT", func(t *testing.T) {
+		proxies := &h2Proxies{t: t, ca: ca, goAway: true}
+		conn, err := proxies.dialer(t).connect(t.Context(), proxy, "192.0.2.1:443")
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		assert.EqualValues(t, 2, proxies.dials.Load())
+	})
+	t.Run("CONNECT-UDP", func(t *testing.T) {
+		proxies := &h2Proxies{t: t, ca: ca, goAway: true}
+		stream, err := proxies.dialer(t).connectUDPStream(t.Context(), proxy, "192.0.2.1", "53")
+		require.NoError(t, err)
+		defer func() { _ = stream.close() }()
+		assert.EqualValues(t, 2, proxies.dials.Load())
+	})
 }
 
 func TestChain_FullH2ConnectionOpensAnother(t *testing.T) {
@@ -1199,6 +1229,8 @@ func TestChain_HTTP3ConnectionGoingAwayIsLeft(t *testing.T) {
 	defer func() { _ = first.Close() }()
 	require.IsType(t, (*h3StreamConn)(nil), first)
 
+	// The proxy leaves a new handshake unanswered from here on.
+	up.t.TLSHandshakeTimeout = 300 * time.Millisecond
 	// Shutdown sends GOAWAY and waits for the first tunnel, which outlives the test.
 	go func() { _ = srv.Shutdown(context.Background()) }()
 	require.Eventually(t, func() bool {
@@ -1276,6 +1308,8 @@ func TestChain_CONNECTNotServedOverHTTP3AndHTTP2GoesOverHTTP11(t *testing.T) {
 	proxyAddr := versionedProxy(t, ca)
 	front, dialer := chainedFront(t, ca, "https://"+proxyAddr.String(), onBoth)
 	up := front.srv.fwd.up
+	// Every version answers here, so no fallback waits for this bound.
+	up.t.TLSHandshakeTimeout = 10 * time.Second
 	proxy := &url.URL{Scheme: "https", Host: proxyAddr.String()}
 
 	_, err = up.dial(t.Context(), "udp", "192.0.2.1:53", "https")
@@ -1347,13 +1381,14 @@ func TestChain_TunnelOverHTTP3IsAConnection(t *testing.T) {
 	origin, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = origin.Close() })
+	interrupted := make(chan struct{})
 	go func() {
 		c, aerr := origin.Accept()
 		if aerr != nil {
 			return
 		}
 		defer func() { _ = c.Close() }()
-		time.Sleep(200 * time.Millisecond)
+		<-interrupted
 		_, _ = io.WriteString(c, "banner")
 		got, _ := io.ReadAll(c)
 		_, _ = fmt.Fprintf(c, "got:%s", got)
@@ -1379,6 +1414,7 @@ func TestChain_TunnelOverHTTP3IsAConnection(t *testing.T) {
 	_, err = conn.Read(make([]byte, 16))
 	require.True(t, errors.Is(err, os.ErrDeadlineExceeded), "%v", err)
 	require.NoError(t, conn.SetReadDeadline(time.Time{}))
+	close(interrupted)
 	banner := make([]byte, 6)
 	_, err = io.ReadFull(conn, banner)
 	require.NoError(t, err)
@@ -2127,11 +2163,11 @@ func TestChain_RefusedSOCKS5CONNECTReportsTheReply(t *testing.T) {
 	tr.Proxy = fixedProxy("socks5://" + proxy)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	_, err := newUpstreamDialer(tr).dial(ctx, "tcp", "example.test:443", "https")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not allowed by ruleset")
-	assert.Less(t, time.Since(start), time.Second)
+	assert.Less(t, time.Since(start), time.Second+pausetest.Since(start))
 }
 
 func TestChain_DatagramFlowThroughSOCKS5(t *testing.T) {
@@ -2604,9 +2640,9 @@ func BenchmarkOwnSockets(b *testing.B) {
 func TestChain_CapsuleExitCloseReturnsAtOnce(t *testing.T) {
 	_, client := tlsPipe(t)
 	c := &connectUDPConn{pipe: newCapsulePipe(client, bufio.NewReader(client))}
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, c.Close())
-	assert.Less(t, time.Since(start), flushTimeout/2, "Close blocked on a proxy that stopped reading")
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "Close blocked on a proxy that stopped reading")
 }
 
 func TestChain_ExitUnderAQUICLegGetsTheFormOfItsEnd(t *testing.T) {
@@ -2742,7 +2778,8 @@ func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T)
 
 	sock.stall.Store(true)
 	q := &QUICCtx{dialed: conn}
-	deadline := time.Now().Add(300 * time.Millisecond)
+	start := pausetest.Now(t)
+	deadline := start.Add(300 * time.Millisecond)
 	done := make(chan struct{})
 	go func() {
 		q.endLegs(causeReturned, deadline)
@@ -2750,7 +2787,7 @@ func TestChain_QUICLegOverAStalledExitEndsByTheDeadlineOfItsCloser(t *testing.T)
 	}()
 	select {
 	case <-done:
-		require.WithinDuration(t, deadline, time.Now(), 200*time.Millisecond)
+		require.WithinDuration(t, deadline, time.Now(), 200*time.Millisecond+pausetest.Since(start))
 	case <-time.After(3 * flushTimeout):
 		t.Fatal("the end of a QUIC leg over a stalled exit ran past the deadline of its closer")
 	}
@@ -2881,13 +2918,13 @@ func TestChain_EarlierDeadlineOfASecondCloserBoundsTheLeg(t *testing.T) {
 	sock.stall.Store(true)
 	v, _ := quicLegs.Load(conn)
 	leg := v.(*quicLeg)
-	start := time.Now()
+	start := pausetest.Now(t)
 	go func() { _ = closeQUIC(conn, 0, causeReturned, start.Add(2*time.Second)) }()
 	time.Sleep(20 * time.Millisecond)
 	_ = closeQUIC(conn, 0, causeReturned, start.Add(300*time.Millisecond))
 	select {
 	case <-leg.done:
-		require.WithinDuration(t, start.Add(300*time.Millisecond), time.Now(), 300*time.Millisecond)
+		require.WithinDuration(t, start.Add(300*time.Millisecond), time.Now(), 300*time.Millisecond+pausetest.Since(start))
 	case <-time.After(3 * time.Second):
 		t.Fatal("leg never ended")
 	}

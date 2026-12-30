@@ -378,10 +378,6 @@ type Datagram struct {
 	Port    uint16
 }
 
-func (d Datagram) Addr() Addr {
-	return Addr{Name: string(d.Name), IP: d.IP, Port: d.Port}
-}
-
 // ParseDatagram splits a datagram into its destination and its payload without copying
 // either. Reassembly is optional and not done, so a fragment is refused with [ErrFragmented].
 func ParseDatagram(b []byte) (Datagram, error) {

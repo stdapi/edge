@@ -184,7 +184,8 @@ func (c *gatedConn) release() {
 }
 
 // failed reports whether the request in flight ends with its failed end: its response was
-// abandoned before its end, or its context ended before the response was read to its end.
+// abandoned before its end, a read of its body failed, or its context ended before the response
+// was read to its end.
 func (c *gatedConn) failed() bool {
 	switch c.exchange.Load() & exState {
 	case exAbandoned:
@@ -193,7 +194,8 @@ func (c *gatedConn) failed() bool {
 		if done, _ := c.inflight.Load().(<-chan struct{}); done != nil {
 			select {
 			case <-done:
-				return true
+				// The exchange may have ended since the first load, its context after it.
+				return c.exchange.Load()&exState != exIdle
 			default:
 			}
 		}

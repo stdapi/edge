@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/stdapi/edge/internal/iterutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,7 +34,7 @@ func TestTxn_Truncate(t *testing.T) {
 	defer txn.Abort()
 	require.NoError(t, txn.Truncate())
 	assert.Zero(t, txn.Len())
-	assert.Zero(t, iterutil.Len(txn.Iter().All()))
+	assert.Zero(t, seqLen(txn.Iter().All()))
 	assert.Equal(t, len(githubAPI)+2, p.Len(), "a truncate is not visible before the commit")
 
 	before := p.Txn(false)
@@ -43,11 +42,11 @@ func TestTxn_Truncate(t *testing.T) {
 	txn.Commit()
 
 	assertEmptyTree(t, p)
-	assert.Zero(t, iterutil.Len(p.Iter().Names()))
+	assert.Zero(t, seqLen(p.Iter().Names()))
 	assert.False(t, p.Admits(target("api.github.test:443"), KindHTTP))
 	assert.Equal(t, len(githubAPI)+2, before.Len())
-	assert.Equal(t, len(githubAPI)+2, iterutil.Len(before.Iter().All()))
-	assert.Equal(t, len(githubAPI), iterutil.Len(before.Iter().Names()))
+	assert.Equal(t, len(githubAPI)+2, seqLen(before.Iter().All()))
+	assert.Equal(t, len(githubAPI), seqLen(before.Iter().Names()))
 	assert.True(t, before.Admits(target("api.github.test:443"), KindHTTP))
 }
 
@@ -74,7 +73,7 @@ func TestTxn_Isolation(t *testing.T) {
 			assert.Equal(t, []string{"a.test/ab", "a.test/ab/cd", "a.test/ab/cd/ef"}, patternsOf(it.All()))
 			assert.Equal(t, []string{"a.test"}, patternsOf(it.Admissions()))
 			assert.Empty(t, patternsOf(it.Names()))
-			assert.Equal(t, 7, iterutil.Len(txn.Iter().All()))
+			assert.Equal(t, 7, seqLen(txn.Iter().All()))
 			return nil
 		}))
 	})
@@ -114,15 +113,15 @@ func TestTxn_Isolation(t *testing.T) {
 				return nil
 			}))
 			assert.Equal(t, len(githubAPI), txn.Len())
-			assert.Equal(t, len(githubAPI), iterutil.Len(txn.Iter().All()))
-			assert.Equal(t, len(githubAPI), iterutil.Len(txn.Iter().Names()))
+			assert.Equal(t, len(githubAPI), seqLen(txn.Iter().All()))
+			assert.Equal(t, len(githubAPI), seqLen(txn.Iter().Names()))
 			assert.False(t, txn.Has[HTTP](pattern, mustMethods(http.MethodGet)))
 			_, ok := txn.Named[HTTP]("GET:" + pattern)
 			assert.False(t, ok)
 			assert.True(t, p.Has[HTTP](pattern, mustMethods(http.MethodGet)))
 			return nil
 		}))
-		assert.Equal(t, 2*len(githubAPI), iterutil.Len(p.Iter().All()))
+		assert.Equal(t, 2*len(githubAPI), seqLen(p.Iter().All()))
 	})
 
 	t.Run("read transactions run uncoordinated", func(t *testing.T) {
@@ -151,7 +150,7 @@ func TestTxn_Isolation(t *testing.T) {
 		})
 		require.ErrorIs(t, err, want)
 		assert.Equal(t, 1, p.Len())
-		assert.Equal(t, 1, iterutil.Len(p.Iter().Names()))
+		assert.Equal(t, 1, seqLen(p.Iter().Names()))
 		assert.False(t, p.Admits(target("api.github.test:443"), KindHTTP))
 	})
 
@@ -338,7 +337,7 @@ func TestTxn_UpdateWithName(t *testing.T) {
 		e, ok := p.Named[HTTP]("foo")
 		require.True(t, ok)
 		assert.Equal(t, "a.test/users", e.Pattern())
-		assert.Zero(t, iterutil.Len(e.RequestMatchers()))
+		assert.Zero(t, seqLen(e.RequestMatchers()))
 	})
 
 	t.Run("name kept", func(t *testing.T) {

@@ -6,8 +6,3 @@ package bytesconv
 func String(buf []byte) string {
 	return string(buf)
 }
-
-// Bytes converts str to a bytes slice value with memory copy.
-func Bytes(str string) []byte {
-	return []byte(str)
-}

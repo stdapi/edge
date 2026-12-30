@@ -369,12 +369,13 @@ func TestKindGRPC_FailAfterTheOriginFailedReadsAsTheStatus(t *testing.T) {
 
 	var readErr, replyErr error
 	p.MustAdd(host+"/pkg.Svc/Method", func(c *GRPCCtx) error {
-		if oerr := c.Open(); oerr != nil {
-			return oerr
-		}
+		// Read before Open, since the failed dial ends Outbound.
 		m, rerr := c.Outbound().ReadMessage()
 		if rerr != nil {
 			return rerr
+		}
+		if oerr := c.Open(); oerr != nil {
+			return oerr
 		}
 		_, readErr = c.Inbound().ReadMessage()
 		replyErr = m.Reply([]byte("answer"))
@@ -1620,14 +1621,15 @@ func TestKindGRPC_CallOnTheHTTP3FrontIsForwarded(t *testing.T) {
 			assert.Empty(t, c.response().Trailer)
 		}},
 		{name: "a message forwarded once the origin stopped reading fails", run: func(t *testing.T) {
-			ended := make(chan struct{})
+			answered := make(chan struct{})
 			o := newGRPCOrigin(t, func(o *grpcOrigin, w http.ResponseWriter, r *http.Request) {
-				defer close(ended)
 				m := make([]byte, len(lpm(0, "m1")))
 				if _, err := io.ReadFull(r.Body, m); err != nil {
 					return
 				}
 				answerOK(w, lpm(0, "r"))
+				_ = http.NewResponseController(w).Flush()
+				<-answered
 			})
 			forwarded := make(chan error, 1)
 			b := newGRPCBench(t, o, func(c *GRPCCtx) error {
@@ -1652,9 +1654,13 @@ func TestKindGRPC_CallOnTheHTTP3FrontIsForwarded(t *testing.T) {
 				if err := r.Forward(); err != nil {
 					return failed(err)
 				}
-				<-ended
-				// The transport receives the end of the stream after the origin handler returns.
-				time.Sleep(100 * time.Millisecond)
+				close(answered)
+				for range 5000 {
+					if c.call.readStopped.Load() {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
 				if m, err = c.Outbound().ReadMessage(); err != nil {
 					return failed(err)
 				}
@@ -1678,7 +1684,10 @@ func TestKindGRPC_CallOnTheHTTP3FrontIsForwarded(t *testing.T) {
 		{name: "a send toward an origin that reset the call fails", run: func(t *testing.T) {
 			type result struct{ inbound, send, outbound error }
 			results := make(chan result, 1)
-			o := newGRPCOrigin(t, func(_ *grpcOrigin, w http.ResponseWriter, _ *http.Request) {
+			o := newGRPCOrigin(t, func(_ *grpcOrigin, w http.ResponseWriter, r *http.Request) {
+				if _, err := io.ReadFull(r.Body, make([]byte, len(lpm(0, "x")))); err != nil {
+					return
+				}
 				w.Header().Set("Content-Type", "application/grpc")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write(lpm(0, "one"))
@@ -1706,8 +1715,12 @@ func TestKindGRPC_CallOnTheHTTP3FrontIsForwarded(t *testing.T) {
 					_ = in.Forward()
 				}
 				// The transport closes the request stream from a goroutine of its own.
-				time.Sleep(50 * time.Millisecond)
-				res.send = m.Send([]byte("again"))
+				for range 300 {
+					if res.send = m.Send([]byte("again")); res.send != nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
 				_, res.outbound = c.Outbound().ReadMessage()
 				results <- res
 				return res.inbound

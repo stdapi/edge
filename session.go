@@ -94,19 +94,6 @@ func (t Target) String() string {
 	return t.Scheme + "://" + t.Authority()
 }
 
-// normalized fills in the scheme and the port from each other when one of them is missing,
-// so a caller-built target matches the same entries a real request would.
-func (t Target) normalized() Target {
-	if t.Scheme == "" {
-		t.Scheme = schemeForPort(t.Port)
-	}
-	if t.Port == "" {
-		t.Port = defaultPort(t.Scheme)
-	}
-	t.Host = stringsutil.ToLowerASCIIString(strings.TrimSuffix(t.Host, "."))
-	return t
-}
-
 var sessionSeq atomic.Uint64
 
 // Session is a unit the proxy decided once, when it arrived: a client connection, a CONNECT,

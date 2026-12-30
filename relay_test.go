@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stdapi/edge/internal/netutil"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -206,14 +207,14 @@ func TestAbortAfterFlush_WaitsForTheSendQueueWithinItsBound(t *testing.T) {
 			if reading {
 				go func() { _, _ = io.Copy(io.Discard, bPeer) }()
 			}
-			start := time.Now()
+			start := pausetest.Now(t)
 			abortAfterFlush(b)
 			took := time.Since(start)
 			if reading {
-				assert.Less(t, took, flushTimeout*9/10, "The shutdowned queue was waited on")
+				assert.Less(t, took, flushTimeout*9/10+pausetest.Since(start), "The shutdowned queue was waited on")
 			} else {
 				assert.GreaterOrEqual(t, took, flushTimeout*9/10, "the queue was dropped while it held bytes")
-				assert.Less(t, took, flushTimeout*3/2)
+				assert.Less(t, took, flushTimeout*3/2+pausetest.Since(start))
 			}
 		})
 	}

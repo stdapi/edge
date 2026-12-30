@@ -15,6 +15,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"io"
+	"iter"
 	"log/slog"
 	"math/big"
 	"net"
@@ -29,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stdapi/edge/internal/stringsutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -400,9 +402,25 @@ func lookupHTTP(p *Proxy, pattern string, matchers ...RequestMatcher) Entry[HTTP
 	return e
 }
 
-func lookupTCP(p *Proxy, pattern string) Entry[TCP] {
-	e, _ := p.Lookup[TCP](pattern)
-	return e
+// normalizedTarget fills in the scheme and the port of t from each other when one of them is
+// missing, so it matches the same entries a real request would.
+func normalizedTarget(t Target) Target {
+	if t.Scheme == "" {
+		t.Scheme = schemeForPort(t.Port)
+	}
+	if t.Port == "" {
+		t.Port = defaultPort(t.Scheme)
+	}
+	t.Host = stringsutil.ToLowerASCIIString(strings.TrimSuffix(t.Host, "."))
+	return t
+}
+
+func seqLen[E any](seq iter.Seq[E]) int {
+	n := 0
+	for range seq {
+		n++
+	}
+	return n
 }
 
 func admissionsLen(p *Proxy) int {
@@ -609,7 +627,7 @@ func match(t *testing.T, p *Proxy, method, scheme, authority, path string) Entry
 func matchRequest(t *testing.T, p *Proxy, scheme, authority string, req *http.Request) Entry[HTTP] {
 	t.Helper()
 	host, port := splitHostPort(authority)
-	target := Target{Scheme: scheme, Host: host, Port: port}.normalized()
+	target := normalizedTarget(Target{Scheme: scheme, Host: host, Port: port})
 
 	tree := p.getTree()
 	c := tree.pool.Get().(*routeCtx)

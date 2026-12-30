@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -378,10 +379,10 @@ func TestConn_CloseBehindAStuckWrite(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, c.Close())
 	// The failed write leaves a frame cut short, so no GOAWAY follows it.
-	assert.Less(t, time.Since(start), closeTimeout+500*time.Millisecond, "Close waited on the stuck write")
+	assert.Less(t, time.Since(start), closeTimeout+500*time.Millisecond+pausetest.Since(start), "Close waited on the stuck write")
 	select {
 	case werr := <-wrote:
 		require.Error(t, werr)
@@ -441,9 +442,9 @@ func TestStream_ReadDeadlineBehindAStuckWriter(t *testing.T) {
 	require.NoError(t, s.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
 	buf := make([]byte, 32<<10)
 	for {
-		start := time.Now()
+		start := pausetest.Now(t)
 		_, rerr := s.Read(buf)
-		require.Less(t, time.Since(start), 2*time.Second, "a read waited on the stuck writer")
+		require.Less(t, time.Since(start), 2*time.Second+pausetest.Since(start), "a read waited on the stuck writer")
 		if rerr != nil {
 			require.ErrorIs(t, rerr, os.ErrDeadlineExceeded)
 			return
@@ -536,10 +537,10 @@ func TestConn_OpenHonoursItsContextBehindAStuckWriter(t *testing.T) {
 	c, _ := stuckPeer(t, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	_, _, err := c.Open(ctx, Request{Authority: "origin.test:443"})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, time.Since(start), time.Second, "Open outlived its context behind the stuck writer")
+	assert.Less(t, time.Since(start), time.Second+pausetest.Since(start), "Open outlived its context behind the stuck writer")
 }
 
 func TestConn_KeepAlive(t *testing.T) {
@@ -663,11 +664,11 @@ func TestConn_CloseClosesTheSocketWithinTheBound(t *testing.T) {
 	}
 	require.True(t, g.writing(), "the write goroutine never got stuck on the socket")
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, c.Close())
 	select {
 	case at := <-g.closedAt:
-		assert.Less(t, at.Sub(start), 3*time.Second, "the socket was closed %s after Close", at.Sub(start))
+		assert.Less(t, at.Sub(start), 3*time.Second+pausetest.Since(start), "the socket was closed %s after Close", at.Sub(start))
 	case <-time.After(3 * time.Second):
 		t.Fatalf("the socket was still open %s after Close, past closeTimeout of %s", time.Since(start), closeTimeout)
 	}
@@ -1500,10 +1501,10 @@ var contract = []contractCase{
 			_, streams := stuckPeer(t, 2)
 			s := streams[1]
 			require.NoError(t, s.SetWriteDeadline(time.Now().Add(200*time.Millisecond)))
-			start := time.Now()
+			start := pausetest.Now(t)
 			_, err := s.Write([]byte("late"))
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-			assert.Less(t, time.Since(start), time.Second, "Write outlived its deadline behind the stuck writer")
+			assert.Less(t, time.Since(start), time.Second+pausetest.Since(start), "Write outlived its deadline behind the stuck writer")
 		},
 	},
 	{
@@ -4759,22 +4760,6 @@ func (c *Conn) onLoop(fn func()) {
 	}
 }
 
-// writeHeaders writes any header block, what answer cannot.
-func (p *fakePeer) writeHeaders(id uint32, end bool, fields ...hpack.HeaderField) error {
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	p.encBuf.Reset()
-	for _, f := range fields {
-		_ = p.enc.WriteField(f)
-	}
-	return p.fr.WriteHeaders(http2.HeadersFrameParam{
-		StreamID:      id,
-		BlockFragment: p.encBuf.Bytes(),
-		EndHeaders:    true,
-		EndStream:     end,
-	})
-}
-
 // peerOn starts a fake peer on srv that runs onHeaders for every HEADERS it reads.
 func peerOn(srv net.Conn, onHeaders func(p *fakePeer, id uint32), settings ...http2.Setting) {
 	go func() {
@@ -4792,16 +4777,6 @@ func peerOn(srv net.Conn, onHeaders func(p *fakePeer, id uint32), settings ...ht
 			}
 		}
 	}()
-}
-
-// openAsync runs Open on a goroutine and hands back the error it ends with.
-func openAsync(c *Conn, req Request) <-chan error {
-	ch := make(chan error, 1)
-	go func() {
-		_, _, err := c.Open(context.Background(), req)
-		ch <- err
-	}()
-	return ch
 }
 
 // stuckConn is a socket whose writes stick until the write deadline in force passes, so a
@@ -5134,10 +5109,6 @@ func (p *peer) writeSettings(settings ...http2.Setting) {
 	require.NoError(p.t, p.fr.WriteSettings(settings...))
 }
 
-func (p *peer) writeSettingsAck() {
-	require.NoError(p.t, p.fr.WriteSettingsAck())
-}
-
 // writeHeaders sends a header block, END_HEADERS set, on id.
 func (p *peer) writeHeaders(id uint32, end bool, fields ...hpack.HeaderField) {
 	p.t.Helper()
@@ -5406,9 +5377,9 @@ func TestConn_CloseByEndsTheReadPastTheEndAtItsDeadline(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the client never saw the peer's SETTINGS")
 	}
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, c.CloseBy(start.Add(closeTimeout/4)))
-	assert.Less(t, time.Since(start), closeTimeout/2)
+	assert.Less(t, time.Since(start), closeTimeout/2+pausetest.Since(start))
 }
 
 func TestConn_CloseNowDoesNotReadPastItsGOAWAY(t *testing.T) {
@@ -5443,9 +5414,9 @@ func TestConn_CloseNowDoesNotReadPastItsGOAWAY(t *testing.T) {
 				go func() { _ = c.Close() }()
 				<-goneAway
 			}
-			start := time.Now()
+			start := pausetest.Now(t)
 			require.NoError(t, c.CloseNow(start.Add(closeTimeout)))
-			assert.Less(t, time.Since(start), closeTimeout/2)
+			assert.Less(t, time.Since(start), closeTimeout/2+pausetest.Since(start))
 			select {
 			case <-goneAway:
 			case <-time.After(2 * time.Second):

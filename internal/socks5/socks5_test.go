@@ -121,7 +121,7 @@ func TestDatagram_RoundTrip(t *testing.T) {
 	}
 	b = append(b, payload...)
 	got, err := ParseDatagram(b)
-	if err != nil || got.Addr() != addr || !bytes.Equal(got.Payload, payload) {
+	if err != nil || datagramAddr(got) != addr || !bytes.Equal(got.Payload, payload) {
 		t.Fatalf("got %v %q %v", got, got.Payload, err)
 	}
 
@@ -155,7 +155,7 @@ func FuzzParseDatagram(f *testing.F) {
 		if err != nil {
 			return
 		}
-		again := AppendDatagramHeader(nil, dg.Addr())
+		again := AppendDatagramHeader(nil, datagramAddr(dg))
 		again = append(again, dg.Payload...)
 		// The reserved bytes are not read, so they are not re-encoded.
 		b[0], b[1] = 0, 0
@@ -183,4 +183,8 @@ func FuzzReadRequest(f *testing.F) {
 			t.Fatalf("request %x re-encodes as %x", b, again.Bytes())
 		}
 	})
+}
+
+func datagramAddr(d Datagram) Addr {
+	return Addr{Name: string(d.Name), IP: d.IP, Port: d.Port}
 }

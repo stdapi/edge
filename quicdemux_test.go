@@ -1096,7 +1096,7 @@ type quicLong struct {
 }
 
 func parseQUICLong(dg []byte) (quicLong, bool) {
-	version, dcid, scid, ok := quicsniff.ParseLongHeader(dg)
+	version, dcid, scid, ok := quicsniff.ParseInvariantHeader(dg)
 	if !ok {
 		return quicLong{}, false
 	}
@@ -1253,13 +1253,6 @@ func initialFrames(frames []byte) (c initialContent, ok bool) {
 		}
 	}
 	return c, true
-}
-
-// serveDemux serves a socket of p through a demultiplexer the test owns, so the test may end
-// it on its own.
-func serveDemux(t *testing.T, p *Proxy) (*quicDemux, netip.AddrPort) {
-	t.Helper()
-	return serveDemuxAt(t, p, "127.0.0.1:0")
 }
 
 func serveDemuxAt(t *testing.T, p *Proxy, addr string) (*quicDemux, netip.AddrPort) {
@@ -1495,7 +1488,7 @@ func (c *cidConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if cid, ok := shortHeaderCID(b); ok {
 		c.written.Store(&cid)
 	}
-	if _, _, scid, ok := quicsniff.ParseLongHeader(b); ok && c.first.Load() == nil {
+	if _, _, scid, ok := quicsniff.ParseInvariantHeader(b); ok && c.first.Load() == nil {
 		scid = bytes.Clone(scid)
 		c.first.Store(&scid)
 	}
@@ -1520,7 +1513,7 @@ func shortHeaderCID(b []byte) ([]byte, bool) {
 // Length field included, RFC 9000 section 17.2. A Version Negotiation or a Retry packet has
 // no length and runs to the end of the datagram.
 func longHeaderPacketLen(b []byte) (int, bool) {
-	version, dcid, scid, ok := quicsniff.ParseLongHeader(b)
+	version, dcid, scid, ok := quicsniff.ParseInvariantHeader(b)
 	if !ok || version == 0 || isRetry(b[0], version) {
 		return 0, false
 	}

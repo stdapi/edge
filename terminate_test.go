@@ -32,6 +32,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stdapi/edge/internal/quicsniff"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -198,9 +199,9 @@ func TestTerminate_SessionCloseEndsAStalledClient(t *testing.T) {
 			sess := waitForSessions(t, p, 1)[0]
 			<-full
 
-			start := time.Now()
+			start := pausetest.Now(t)
 			_ = sess.Close()
-			assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2, "Close outlived its deadline")
+			assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2+pausetest.Since(start), "Close outlived its deadline")
 			assert.Eventually(t, func() bool { return len(slices.Collect(p.Sessions())) == 0 },
 				flushTimeout, 10*time.Millisecond, "the session outlived its close")
 		})
@@ -2432,13 +2433,16 @@ func TestTerminate_ClientHelloAfterTheSniffTimeoutFailsVisibly(t *testing.T) {
 	p, err := New(WithCA(ca), WithSniffTimeout(200*time.Millisecond))
 	require.NoError(t, err)
 	read := make(chan error, 1)
+	started := make(chan struct{})
 	p.MustAdd[TCP]("svc.test:443", func(c *TCPCtx) error {
+		close(started)
 		_, rerr := c.Client().Read(make([]byte, 1))
 		read <- rerr
 		return rerr
 	})
 	conn := connectRaw(t, startProxy(t, p), "svc.test:443")
-	time.Sleep(400 * time.Millisecond)
+	// The handler starts once the sniff timeout has passed.
+	<-started
 	// The record header of a ClientHello and the start of its handshake message.
 	_, err = conn.Write([]byte{0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00})
 	require.NoError(t, err)
@@ -2457,13 +2461,16 @@ func TestTerminate_SilentClientSpeaksPlaintextAfterTheSniffTimeout(t *testing.T)
 	p, err := New(WithCA(ca), WithSniffTimeout(200*time.Millisecond))
 	require.NoError(t, err)
 	got := make(chan string, 1)
+	started := make(chan struct{})
 	p.MustAdd[TCP]("svc.test:25", func(c *TCPCtx) error {
+		close(started)
 		line, rerr := bufio.NewReader(c.Client()).ReadString('\n')
 		got <- line
 		return rerr
 	})
 	conn := connectRaw(t, startProxy(t, p), "svc.test:25")
-	time.Sleep(400 * time.Millisecond)
+	// The handler starts once the sniff timeout has passed.
+	<-started
 	// A first byte of 0x16 that is no TLS record header.
 	_, err = conn.Write([]byte("\x16 EHLO client\n"))
 	require.NoError(t, err)

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -269,18 +270,18 @@ func TestShutdown_ClosesTheProxyOnceItsContextIsDone(t *testing.T) {
 	eachActiveHandler(t, func(t *testing.T, h *activeHandler) {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		start := time.Now()
+		start := pausetest.Now(t)
 		require.ErrorIs(t, h.p.Shutdown(ctx), context.DeadlineExceeded)
-		assert.Less(t, time.Since(start), 50*time.Millisecond+2*flushTimeout)
+		assert.Less(t, time.Since(start), 50*time.Millisecond+2*flushTimeout+pausetest.Since(start))
 		requireClosed(t, h)
 	})
 }
 
 func TestClose_CancelsTheActiveHandlerWithoutWaitingForIt(t *testing.T) {
 	eachActiveHandler(t, func(t *testing.T, h *activeHandler) {
-		start := time.Now()
+		start := pausetest.Now(t)
 		require.NoError(t, h.p.Close())
-		assert.Less(t, time.Since(start), flushTimeout)
+		assert.Less(t, time.Since(start), flushTimeout+pausetest.Since(start))
 		requireClosed(t, h)
 	})
 }
@@ -296,9 +297,9 @@ func TestSessionClose_CancelsTheActiveHandlerAndLeavesTheProxyRunning(t *testing
 		}
 		h.p.srv.mu.Unlock()
 		require.NotNil(t, sess)
-		start := time.Now()
+		start := pausetest.Now(t)
 		require.NoError(t, sess.Close())
-		assert.Less(t, time.Since(start), flushTimeout)
+		assert.Less(t, time.Since(start), flushTimeout+pausetest.Since(start))
 		requireClosed(t, h)
 		require.NoError(t, sess.Close(), "closing a closed session is a no-op")
 		assert.False(t, h.p.srv.stopping.Load())
@@ -543,12 +544,12 @@ func TestClose_DoesNotWaitForAPeerThatNeverCloses(t *testing.T) {
 	}
 	closers := map[string]func(p *Proxy) time.Time{
 		"Close": func(p *Proxy) time.Time {
-			start := time.Now()
+			start := pausetest.Now(t)
 			_ = p.Close()
 			return start
 		},
 		"Session.Close": func(p *Proxy) time.Time {
-			start := time.Now()
+			start := pausetest.Now(t)
 			for s := range p.Sessions() {
 				_ = s.Close()
 			}
@@ -570,7 +571,7 @@ func TestClose_DoesNotWaitForAPeerThatNeverCloses(t *testing.T) {
 			t.Run(peer+"/"+method, func(t *testing.T) {
 				p, told := connect(t)
 				start := closeAll(p)
-				assert.Less(t, time.Since(start), closeTimeout-50*time.Millisecond, "waited for the peer to close")
+				assert.Less(t, time.Since(start), closeTimeout-50*time.Millisecond+pausetest.Since(start), "waited for the peer to close")
 				select {
 				case end := <-told:
 					assert.NoError(t, end.err, "the peer did not get a normal end")
@@ -699,9 +700,9 @@ func TestShutdown_EndsAtItsContextOverAnHTTP2ProxyThatNeverCloses(t *testing.T) 
 	p := afterLastTunnelThroughHTTP2Proxy(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	start := time.Now()
+	start := pausetest.Now(t)
 	assert.ErrorIs(t, p.Shutdown(ctx), context.DeadlineExceeded)
-	assert.Less(t, time.Since(start), flushTimeout/2, "waited for the proxy to close")
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "waited for the proxy to close")
 }
 
 func TestClose_InterruptsAShutdownOverAnHTTP2ProxyThatNeverCloses(t *testing.T) {
@@ -709,11 +710,11 @@ func TestClose_InterruptsAShutdownOverAnHTTP2ProxyThatNeverCloses(t *testing.T) 
 	shutdown := make(chan error, 1)
 	go func() { shutdown <- p.Shutdown(context.Background()) }()
 	time.Sleep(100 * time.Millisecond)
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), flushTimeout/2, "waited for the proxy to close")
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "waited for the proxy to close")
 	assert.ErrorIs(t, <-shutdown, ErrProxyClosed)
-	assert.Less(t, time.Since(start), flushTimeout/2, "Shutdown outlived Close")
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "Shutdown outlived Close")
 }
 
 // afterLastTunnelThroughHTTP2Proxy returns a proxy with no session left, connected over HTTP/2

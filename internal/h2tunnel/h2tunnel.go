@@ -566,6 +566,10 @@ func (c *Conn) expireWrite(s *Stream) {
 // credit grants back n bytes read on s, or on the connection alone with a nil s. What is
 // due goes out in one WINDOW_UPDATE however many grants it merges.
 func (c *Conn) credit(s *Stream, n int64, g grant) {
+	if s != nil && s.gone {
+		// No later read of the stream would grant what this one defers.
+		g = grantAll
+	}
 	c.recv.add(n, g)
 	if s == nil || s.gone || s.remoteEnd {
 		return

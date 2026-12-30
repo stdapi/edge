@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stdapi/edge/internal/iterutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -3799,7 +3798,7 @@ func TestRouting_HostnameSwitchDuringLookups(t *testing.T) {
 	tree := p.getTree()
 	assert.Equal(t, 3*len(githubAPI), tree.handlers)
 	assert.Equal(t, 1, tree.admissions)
-	assert.Equal(t, 3*len(githubAPI), iterutil.Len(p.Iter().Names()))
+	assert.Equal(t, 3*len(githubAPI), seqLen(p.Iter().Names()))
 	assert.Len(t, tree.patterns.wildcards, 1)
 	assert.Empty(t, tree.patterns.statics)
 	assert.Empty(t, tree.patterns.params)

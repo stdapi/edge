@@ -652,6 +652,9 @@ func (u *upstreamDialer) h2Failed(proxy *url.URL, cc *h2tunnel.Conn, err error, 
 		u.remember(noH2Connect, proxy)
 	case errors.Is(err, h2tunnel.ErrStreamLimit):
 		// The next round opens a connection of its own.
+	case errors.Is(err, h2tunnel.ErrGoAway):
+		// The proxy never saw the request. Another tunnel may also have retired the connection
+		// before this one opened its stream on it.
 	default:
 		return shared && !cc.CanOpen()
 	}
@@ -1096,9 +1099,9 @@ func (u *upstreamDialer) connectUDPStream(ctx context.Context, proxy *url.URL, h
 			// CONNECT tunnels.
 			u.remember(noH2Extended, proxy)
 			continue
-		case err != nil && pooled && !retried && ctx.Err() == nil && !isRefusal(err) && !errors.Is(err, errMalformedAnswer):
-			// The pooled connection was gone, going away or full as the tunnel was opened
-			// on it, and the proxy saw nothing of the tunnel. The next round finds the
+		case err != nil && (pooled || errors.Is(err, h2tunnel.ErrGoAway)) && !retried && ctx.Err() == nil && !isRefusal(err) && !errors.Is(err, errMalformedAnswer):
+			// The pooled connection was gone or full as the tunnel was opened on it, or the
+			// connection was going away, and the proxy saw nothing of the tunnel. The next round finds the
 			// connection unusable and opens another.
 			retried = true
 			continue

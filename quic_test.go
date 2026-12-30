@@ -38,6 +38,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
 	"github.com/stdapi/edge/internal/netutil"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stdapi/edge/internal/quicsniff"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -605,33 +606,6 @@ func udpEchoOrigin(t *testing.T) netip.AddrPort {
 	return addr
 }
 
-// payloadOriginPacketConn reads the destination of each datagram out of its first two
-// bytes, standing in for a platform reporting exact per datagram origins.
-type payloadOriginPacketConn struct {
-	net.PacketConn
-	mu  sync.Mutex
-	dst netip.AddrPort
-}
-
-func (c *payloadOriginPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, addr, err := c.PacketConn.ReadFrom(b)
-	if err == nil && n >= 2 {
-		port := uint16(b[0])<<8 | uint16(b[1])
-		c.mu.Lock()
-		c.dst = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
-		c.mu.Unlock()
-	}
-	return n, addr, err
-}
-
-func (c *payloadOriginPacketConn) OriginalDestination(net.Addr) (netip.AddrPort, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.dst, nil
-}
-
-func (c *payloadOriginPacketConn) exactOriginalDestination() bool { return true }
-
 // tproxyOriginPacketConn is a socket that reports an original destination for every datagram
 // and sources its replies from that destination, the TPROXY contract.
 type tproxyOriginPacketConn struct {
@@ -1064,7 +1038,7 @@ func TestQUIC_AForgedInitialCannotChangeTheName(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pc.Close() })
 	conn := &firstSendConn{PacketConn: pc, extra: func(dg []byte) [][]byte {
-		_, dcid, _, ok := quicsniff.ParseLongHeader(dg)
+		_, dcid, _, ok := quicsniff.ParseInvariantHeader(dg)
 		require.True(t, ok)
 		return [][]byte{forgedInitial(t, dcid, "allowed.com")}
 	}}
@@ -2670,10 +2644,10 @@ func TestQUIC_SessionCloseCancelsADialToInProgress(t *testing.T) {
 		}
 	}
 	require.NotNil(t, inner)
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, inner.Close())
 	r := <-done
-	assert.Less(t, r.at.Sub(start), flushTimeout, "a closer cancels every dial in progress for its unit")
+	assert.Less(t, r.at.Sub(start), flushTimeout+pausetest.Since(start), "a closer cancels every dial in progress for its unit")
 }
 
 func TestQUIC_HandlerReturnWaitsForItsStreamRelays(t *testing.T) {

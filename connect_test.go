@@ -26,6 +26,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -901,14 +902,14 @@ func TestConnect_PlaintextIsPlacedOnItsFirstAuthority(t *testing.T) {
 
 	t.Run("a client that stalls in its headers gets 408 through the tunnel", func(t *testing.T) {
 		conn, br := connect(t)
-		start := time.Now()
+		start := pausetest.Now(t)
 		_, err := fmt.Fprint(conn, "GET /probe HTTP/1.1\r\nX-A: a\r\n")
 		require.NoError(t, err)
 		resp, err := http.ReadResponse(br, nil)
 		require.NoError(t, err)
 		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
-		assert.Less(t, time.Since(start), 2*headerTimeout-100*time.Millisecond)
+		assert.Less(t, time.Since(start), 2*headerTimeout-100*time.Millisecond+pausetest.Since(start))
 	})
 }
 

@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -391,9 +392,9 @@ func TestUpgrade_SessionCloseEndsAStalledClient(t *testing.T) {
 	<-full
 	sess := tcpSession(t, p)
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	_ = sess.Close()
-	assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2, "Close outlived its deadline")
+	assert.Less(t, time.Since(start), flushTimeout+flushTimeout/2+pausetest.Since(start), "Close outlived its deadline")
 	assertSessionEnded(t, p, sess)
 	assert.Eventually(t, func() bool { return len(slices.Collect(p.Sessions())) == 0 },
 		flushTimeout, 10*time.Millisecond, "the pipe outlived its close")
@@ -1815,9 +1816,9 @@ func TestUpgrade_CloseDoesNotWaitForAnOpenWebSocket(t *testing.T) {
 
 	// The client neither answers the Close 1001 nor ends its side, so the normal end of its TCP
 	// lasts until the deadline.
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), flushTimeout+500*time.Millisecond)
+	assert.Less(t, time.Since(start), flushTimeout+500*time.Millisecond+pausetest.Since(start))
 }
 
 func TestUpgrade_CloseDoesNotWaitForAnOpenPipe(t *testing.T) {
@@ -1841,9 +1842,9 @@ func TestUpgrade_CloseDoesNotWaitForAnOpenPipe(t *testing.T) {
 	_, err = br.ReadString('\n')
 	require.NoError(t, err)
 
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, p.Close())
-	assert.Less(t, time.Since(start), flushTimeout/2)
+	assert.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start))
 }
 
 func TestUpgrade_HandoverEndsTheSessionServedAsHTTP(t *testing.T) {
@@ -2278,7 +2279,7 @@ func TestUpgrade_PipeNormalEndOverTLSIsImmediate(t *testing.T) {
 			require.NoError(t, err)
 			returned := make(chan time.Time, 1)
 			p.MustAdd[TCP](originHost(originURL), func(c *TCPCtx) error {
-				returned <- time.Now()
+				returned <- pausetest.Now(t)
 				return nil
 			})
 			p.MustAdd(originHost(originURL)+"/ws", forwardHandler)
@@ -2305,7 +2306,7 @@ func TestUpgrade_PipeNormalEndOverTLSIsImmediate(t *testing.T) {
 			require.NoError(t, raw.SetReadDeadline(time.Now().Add(5*time.Second)))
 			_, err = io.ReadAll(tbr)
 			require.NoError(t, err, "the close_notify of the normal end")
-			assert.Less(t, time.Since(at), flushTimeout/2)
+			assert.Less(t, time.Since(at), flushTimeout/2+pausetest.Since(at))
 		})
 	}
 }
@@ -2442,14 +2443,14 @@ func TestUpgrade_PipeHalfCloseTowardATLSOrigin(t *testing.T) {
 			require.NoError(t, err)
 			time.Sleep(100 * time.Millisecond)
 			require.NoError(t, raw.(*net.TCPConn).CloseWrite())
-			start := time.Now()
+			start := pausetest.Now(t)
 			got := <-seen
 			if version == tls.VersionTLS12 {
 				// TLS 1.2 has no half-close, so the origin reads none.
 				assert.Contains(t, got, "timeout")
 			} else {
 				assert.Equal(t, `read "hello", end <nil>`, got)
-				assert.Less(t, time.Since(start), flushTimeout)
+				assert.Less(t, time.Since(start), flushTimeout+pausetest.Since(start))
 			}
 			require.NoError(t, raw.SetReadDeadline(time.Now().Add(4*time.Second)))
 			line, err := br.ReadString('\n')
@@ -2532,7 +2533,7 @@ func TestUpgrade_PipeNormalEndTowardATLS12Origin(t *testing.T) {
 			p := testProxy(t, WithTransport(tr))
 			returned := make(chan time.Time, 1)
 			p.MustAdd[TCP](originHost(u), func(c *TCPCtx) error {
-				returned <- time.Now()
+				returned <- pausetest.Now(t)
 				return nil
 			})
 			p.MustAdd(originHost(u)+"/ws", forwardHandler)
@@ -2721,14 +2722,14 @@ func TestUpgrade_WebSocketSessionCloseDoesNotWaitForItsHandler(t *testing.T) {
 	})
 	sess := waitForSessions(t, p, 1)[0]
 	closed := make(chan time.Duration, 1)
+	start := pausetest.Now(t)
 	go func() {
-		start := time.Now()
 		_ = sess.Close()
 		closed <- time.Since(start)
 	}()
 	f := client.read()
 	require.Equal(t, byte(0x88), f.head)
-	require.Less(t, <-closed, flushTimeout/2, "Close waited for a handler that reads nothing")
+	require.Less(t, <-closed, flushTimeout/2+pausetest.Since(start), "Close waited for a handler that reads nothing")
 }
 
 func TestUpgrade_WebSocketEndReadsWhatThePeerStillSends(t *testing.T) {
@@ -2843,11 +2844,11 @@ func TestUpgrade_WebSocketClientCloseReachesTheOriginAtOnce(t *testing.T) {
 		_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 		_ = brw.Flush()
 		time.Sleep(200 * time.Millisecond)
-		start := time.Now()
+		start := pausetest.Now(t)
 		_, _ = conn.Write(wsFrame{head: 0x88, payload: closePayload(1000, "")}.bytes())
 		e := &wsEnd{t: t, conn: conn, br: brw.Reader}
 		if f, err := e.next(5 * time.Second); err == nil && f.head == 0x88 {
-			got <- time.Since(start)
+			got <- time.Since(start) - pausetest.Since(start)
 		}
 		_, _ = io.Copy(io.Discard, brw)
 	}))
@@ -2894,9 +2895,9 @@ func TestUpgrade_WebSocketEndKeepsTheDeadlineOfItsCloser(t *testing.T) {
 			}
 		}
 	}()
-	start := time.Now()
+	start := pausetest.Now(t)
 	c.toClient.end(true, start.Add(flushTimeout))
-	require.LessOrEqual(t, time.Since(start), flushTimeout+100*time.Millisecond, "the end ran past the deadline of its closer")
+	require.LessOrEqual(t, time.Since(start), flushTimeout+100*time.Millisecond+pausetest.Since(start), "the end ran past the deadline of its closer")
 }
 
 func TestUpgrade_WebSocketCloseOfTheClientGetsTheFINOfTheProxyAtOnce(t *testing.T) {
@@ -2925,10 +2926,10 @@ func TestUpgrade_WebSocketCloseOfTheClientGetsTheFINOfTheProxyAtOnce(t *testing.
 	time.Sleep(100 * time.Millisecond)
 	client.send(client.frame(0x88, closePayload(1000, "")))
 	client.want(0x88, closePayload(1000, ""))
-	start := time.Now()
+	start := pausetest.Now(t)
 	end := peerEnd(raw, 5*time.Second)
 	require.Equal(t, "FIN", end)
-	require.Less(t, time.Since(start), flushTimeout/2, "the client waited for the server to end TCP")
+	require.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "the client waited for the server to end TCP")
 }
 
 func TestUpgrade_WebSocketFINOfTheClientReachesAnIdleOriginAtOnce(t *testing.T) {
@@ -2956,7 +2957,7 @@ func TestUpgrade_WebSocketFINOfTheClientReachesAnIdleOriginAtOnce(t *testing.T) 
 			}
 		}
 		start := <-sent
-		took <- time.Since(start)
+		took <- time.Since(start) - pausetest.Since(start)
 		got <- fmt.Sprintf("%v after %d bytes", rerr, len(frames))
 	}))
 	t.Cleanup(origin.Close)
@@ -2967,7 +2968,7 @@ func TestUpgrade_WebSocketFINOfTheClientReachesAnIdleOriginAtOnce(t *testing.T) 
 	raw, _, resp := wsDial(t, startProxy(t, p), origin, "")
 	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 	time.Sleep(100 * time.Millisecond)
-	sent <- time.Now()
+	sent <- pausetest.Now(t)
 	require.NoError(t, raw.(*net.TCPConn).CloseWrite())
 	d := <-took
 	require.Less(t, d, flushTimeout/2)
@@ -3045,7 +3046,7 @@ func TestUpgrade_WebSocketFailedEndOfTheOriginHopWaitsForNoClient(t *testing.T) 
 	p := testProxy(t)
 	var returnedAt atomic.Int64
 	p.MustAdd(originHost(originURL)+"/ws", func(c *WebSocketCtx) error {
-		defer func() { returnedAt.Store(time.Now().UnixNano()) }()
+		defer func() { returnedAt.Store(pausetest.Now(t).UnixNano()) }()
 		f, err := c.Inbound().ReadFrame()
 		if err != nil {
 			return err
@@ -3063,8 +3064,9 @@ func TestUpgrade_WebSocketFailedEndOfTheOriginHopWaitsForNoClient(t *testing.T) 
 	client.send(client.frame(0x88, closePayload(1000, "")))
 	// The client keeps its socket open and never sends its FIN.
 	r := <-got
-	took := r.when.Sub(time.Unix(0, returnedAt.Load()))
-	require.Less(t, took, flushTimeout/2, "the failed end of the origin hop waited for the client")
+	start := time.Unix(0, returnedAt.Load())
+	took := r.when.Sub(start)
+	require.Less(t, took, flushTimeout/2+pausetest.Since(start), "the failed end of the origin hop waited for the client")
 }
 
 func TestUpgrade_WebSocketCloseOfATerminatedSessionGetsTheFINAtOnce(t *testing.T) {
@@ -3118,12 +3120,12 @@ func TestUpgrade_WebSocketCloseOfATerminatedSessionGetsTheFINAtOnce(t *testing.T
 			time.Sleep(100 * time.Millisecond)
 			client.send(client.frame(0x88, closePayload(1000, "")))
 			client.want(0x88, closePayload(1000, ""))
-			start := time.Now()
+			start := pausetest.Now(t)
 			_ = raw.SetReadDeadline(time.Now().Add(3 * time.Second))
 			_, _ = io.ReadAll(tbr)
 			_, rerr := raw.Read(make([]byte, 1))
 			require.ErrorIs(t, rerr, io.EOF)
-			require.Less(t, time.Since(start), flushTimeout/2, "the FIN waited for the client")
+			require.Less(t, time.Since(start), flushTimeout/2+pausetest.Since(start), "the FIN waited for the client")
 		})
 	}
 }

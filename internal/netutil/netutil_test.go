@@ -13,61 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestStripHostPort(t *testing.T) {
-	cases := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{
-			name:  "host with port",
-			input: "example.com:8080",
-			want:  "example.com",
-		},
-		{
-			name:  "host without port",
-			input: "example.com",
-			want:  "example.com",
-		},
-		{
-			name:  "host with trailing dot",
-			input: "example.com.",
-			want:  "example.com",
-		},
-		{
-			name:  "host with port and trailing dot",
-			input: "example.com.:8080",
-			want:  "example.com",
-		},
-		{
-			name:  "ipv4 with port",
-			input: "192.168.1.1:80",
-			want:  "192.168.1.1",
-		},
-		{
-			name:  "ipv6 with port",
-			input: "[::1]:8080",
-			want:  "::1",
-		},
-		{
-			name:  "empty string",
-			input: "",
-			want:  "",
-		},
-		{
-			name:  "invalid host port returns unchanged",
-			input: "[invalid",
-			want:  "[invalid",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, StripHostPort(tc.input))
-		})
-	}
-}
-
 func TestParsePrefix(t *testing.T) {
 	cases := []struct {
 		name       string

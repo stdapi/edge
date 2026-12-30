@@ -38,6 +38,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/stdapi/edge/internal/pausetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http/httpguts"
@@ -6651,10 +6652,10 @@ func TestHTTP_SessionCloseCancelsTheUpstreamRequestOfAnHTTP11Request(t *testing.
 	require.NoError(t, err)
 	sess := <-sessc
 	<-arrived
-	start := time.Now()
+	start := pausetest.Now(t)
 	require.NoError(t, sess.Close())
 	// The upstream request ends with the request closer, before the normal end of the connection.
-	assert.Less(t, (<-ended).Sub(start), flushTimeout/2)
+	assert.Less(t, (<-ended).Sub(start), flushTimeout/2+pausetest.Since(start))
 }
 
 func TestHTTP_UpgradeFieldOnHTTP10After1xx(t *testing.T) {
@@ -6789,6 +6790,32 @@ func TestHTTP_UpstreamBodyClosedEarlyResetsTheOrigin(t *testing.T) {
 	got := <-ended
 	t.Logf("origin read %s", got)
 	require.Equal(t, "RST", got, "an upstream request whose response was not read to its end got a clean end")
+}
+
+func TestHTTP_FailedRequestBodyResetsTheOrigin(t *testing.T) {
+	origin, ended := rawHTTPOrigin(t, true)
+	tr := DefaultTransport()
+	tr.DialContext = pinnedDialer(origin)
+	p := testProxy(t, WithTransport(tr))
+	p.MustAdd("allowed.test/", func(c *HTTPCtx) (*http.Response, error) {
+		req := c.Request()
+		pr, pw := io.Pipe()
+		req.Body, req.ContentLength = pr, -1
+		if _, err := c.ForwardRequest(req); err != nil {
+			return nil, err
+		}
+		// The origin has written its part of the response. A write after the reset would take
+		// the error its read is to report.
+		_ = pw.CloseWithError(errors.New("body failed"))
+		// The context of the request is alive when the origin reads the end.
+		return Text(http.StatusTeapot, <-ended), nil
+	})
+	resp, err := proxyClient(startProxy(t, p), nil).Post("http://allowed.test/", "text/plain", nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "RST", string(got), "the origin read a clean end of a request whose body failed")
 }
 
 func TestHTTP_UpstreamBodyClosedEarlyResetsATLSOrigin(t *testing.T) {

@@ -288,8 +288,7 @@ type quicConn struct {
 	sniffer  *quicsniff.Reassembler
 	sess     *Session
 	// qc is the terminated connection, nil until the QUIC server accepts it.
-	qc     *quic.Conn
-	cancel context.CancelFunc
+	qc *quic.Conn
 	// stack terminates the connection, nil in every other state.
 	stack *quicIntercept
 
@@ -311,12 +310,6 @@ type quicConn struct {
 	state quicConnState
 	// doomed marks a connection closed before the QUIC server accepted it.
 	doomed bool
-}
-
-func (c *quicConn) end() {
-	if c.cancel != nil {
-		c.cancel()
-	}
 }
 
 // udpFlow is one datagram flow, a client socket talking to one destination. It holds the
@@ -1924,7 +1917,6 @@ func (d *quicDemux) removeConnLocked(flow *quicFlow, conn *quicConn) {
 	if conn.state != connRejected {
 		flow.lastSeen = time.Now()
 	}
-	conn.end()
 }
 
 func (d *quicDemux) releaseInterceptLocked(conn *quicConn) {
@@ -2185,7 +2177,6 @@ func (d *quicDemux) beginTermination(from flowKey, client net.Addr, conn *quicCo
 	conn.pending = nil
 	conn.pendingBytes = 0
 	conn.sess = sess
-	conn.cancel = cancel
 	conn.kind = kind
 	conn.stack = it
 	it.conns++
@@ -2260,7 +2251,6 @@ func (d *quicDemux) rejectConnLocked(conn *quicConn) {
 	conn.pending = nil
 	conn.pendingBytes = 0
 	conn.sess = nil
-	conn.end()
 }
 
 func (d *quicDemux) logRejected(from flowKey, reason string) {
@@ -2300,7 +2290,6 @@ func (d *quicDemux) sweepIdle() {
 					conn.sniffer = nil
 					conn.pending, conn.pendingBytes = nil, 0
 					conn.sess = nil
-					conn.end()
 					expired = append(expired, expiredConn{client: flow.client, conn: conn})
 				}
 			case connRejected:
