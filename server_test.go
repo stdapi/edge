@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/qpack"
@@ -2576,14 +2577,25 @@ func TestServe_CallerTLSListenerServesBothProtocols(t *testing.T) {
 }
 
 func TestServe_SilentConnectionEndsAtTheReadHeaderTimeout(t *testing.T) {
-	p := testProxy(t, WithReadHeaderTimeout(500*time.Millisecond))
-	conn, err := net.Dial("tcp", startProxy(t, p))
-	require.NoError(t, err)
-	defer conn.Close()
-	start := time.Now()
-	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, _ = conn.Read(make([]byte, 1))
-	assert.Less(t, time.Since(start), 800*time.Millisecond)
+	const timeout = 500 * time.Millisecond
+	p := testProxy(t, WithReadHeaderTimeout(timeout))
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		ln := newPipeListener()
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			_ = p.Serve(ln)
+		}()
+		start := time.Now()
+		ln.ch <- server
+		_, err := client.Read(make([]byte, 1))
+		require.Error(t, err)
+		assert.Equal(t, timeout, time.Since(start))
+		_ = p.Close()
+		<-served
+	})
 }
 
 // emfileListener fails its first Accept with EMFILE.

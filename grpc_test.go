@@ -369,12 +369,13 @@ func TestKindGRPC_FailAfterTheOriginFailedReadsAsTheStatus(t *testing.T) {
 
 	var readErr, replyErr error
 	p.MustAdd(host+"/pkg.Svc/Method", func(c *GRPCCtx) error {
-		if oerr := c.Open(); oerr != nil {
-			return oerr
-		}
+		// Read before Open, since the failed dial ends Outbound.
 		m, rerr := c.Outbound().ReadMessage()
 		if rerr != nil {
 			return rerr
+		}
+		if oerr := c.Open(); oerr != nil {
+			return oerr
 		}
 		_, readErr = c.Inbound().ReadMessage()
 		replyErr = m.Reply([]byte("answer"))
